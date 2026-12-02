@@ -863,6 +863,14 @@ explorer_model <- function(o, panels) {
                                  if (o$convergence_iv) "| conv_gdp ~ conv_iv"))
     m <- fixest::feols(f, data = d, cluster = ~GID_0, panel.id = ~GID_1 + year, notes = FALSE)
     m$country <- d$GID_0[fixest::obs(m)]
+    # What the cross-validation (R/cv.R) refits on subsets: the terms, effects
+    # and instrument of the formula and the columns they use on the model's rows.
+    fe <- fixed_effects_formula(o$fe, panels$fe_slopes, o$effects)
+    iv <- if (o$convergence_iv) "conv_gdp ~ conv_iv"
+    m$cv_design <- list(terms = terms, fe = fe, iv = iv, slopes = if (o$effects != "year") panels$fe_slopes[[o$fe]],
+                        effects = o$effects, convergence = o$convergence,
+                        data = d[fixest::obs(m), intersect(names(d), unique(c(".outcome", "GID_0", "GID_1", "year", "t", "t2",
+                                                                              all.vars(f))))])
     m
   }
   m <- fit(o$shape)
@@ -939,7 +947,9 @@ explorer_model <- function(o, panels) {
     # stays at the country's value).
     inc_window = if (trailing) panels$trailing_income_years,
     share_window = if (o$share_trailing) panels$trailing_share_years,
-    knots = if (any_splines(o$shape)) knots, spline_test = spline_test
+    knots = if (any_splines(o$shape)) knots, spline_test = spline_test,
+    # The design for the cross-validation (R/cv.R; dropped from app snapshots).
+    cv_design = m$cv_design
   )
   model_cache[[key]] <- model
   model
