@@ -115,6 +115,372 @@ cider_mix <- function(cider, model, fractions, weight = "population") {
        fractions = f, shares = share, tg_per_c = 1 / sum(cooling))
 }
 
+# Efficacy of geoengineering in the residual vector model ----------------------
+# Belaia, Moreno-Cruz and Keith (2021, Clim. Change Econ. 12, 2150008), after
+# Moreno-Cruz, Ricke and Keith (2012): with climate linear in the forcings and
+# damages quadratic in the climate, the damage with geoengineering over the
+# damage without it is
+#   E(g) = 1 + kappa^2 g^2 - 2 kappa g cos(theta),
+# g the geoengineering relative to the warming, theta the angle between the
+# climate responses to the two in the space of the impact-relevant variables
+# and kappa the ratio of their lengths (1 in the paper). The minimum is
+# sin^2(theta), at g* = cos(theta) / kappa.
+#
+# sai_efficacy() measures E(g) with the setting's own projection: with the
+# CIDER mix `fractions` of `cider_model` (cider_mix(), pattern weight `weight`;
+# NULL: the model's), the warming G = B - g (B - ref) from PROJECTION_FROM on
+# (B: the scenario's median warming; ref: its mean over the model's horizon,
+# the zero of the losses, so g = 1 restores the horizon climate, not the
+# preindustrial one), each country's change (t_slope - g t_sai)(B - ref) in T
+# and likewise in P (project_setting(sai =)). The damage D(g) (% of GDP,
+# positive a loss) of each component (total, T only, P only) at each year of
+# `at`: the global loss in that year (`metric` "level") or the discounted sum of
+# the lost GDP from PROJECTION_FROM to it over that of the GDP (`metric` "npv",
+# `rate` a year). E(g) = D(g) / D(0), at the estimate and at each coefficient
+# draw (the same draws at every g; `draws`).
+#
+# The loss is not quadratic (linear T arms; moderators; growth effects), so
+# theta and kappa are not constants. Returned:
+#   curve        each g evaluated (the grid `g`, plus the points of the search
+#                for g* when `refine`) x `at` x component: warming (B - ref in
+#                that year, C), damage, E and its 2.5-97.5% over the draws,
+#                theta_local: the angle the fitted kappa gives E(g) at that g,
+#                acos((1 + kappa^2 g^2 - E) / (2 kappa g)), NA outside [-1, 1]
+#                (constant if E is a parabola);
+#   fit          by `at` x component: the RVM fitted to the grid by least
+#                squares (E - 1 = b g^2 - 2 a g; kappa = sqrt(b), cos(theta) =
+#                a / kappa; theta = 0 and kappa refitted when a / kappa > 1;
+#                NA when b <= 0, E not convex), its rmse; the optimum over the
+#                evaluated g: g_star, E_min, theta_eff = asin(sqrt(E_min)) (the
+#                angle with the same minimum, whatever the shape), with their
+#                2.5-97.5% over the draws; `flag`: why a value is missing;
+#   homogeneity  sai_homogeneity() of the curve: does E depend on g only (as in
+#                the paper), or on the warming level too (the years of `at`)?
+#   belaia       the total component's angle and kappa, for E(kappa G / C) in
+#                the paper's damage function (its impact term I is not here);
+#   meta         the settings, the mix (shares, tg_per_c: Tg SO2/yr per C of
+#                cooling), countries, coverage, countries without a CIDER
+#                pattern (sai_fallback).
+SAI_EFFICACY_COMPONENTS <- c(total = "loss", T = "loss_T", P = "loss_P")
+
+sai_efficacy <- function(spec, scen_data, scenario, cider, cider_model = "mean",
+                         fractions = c(`30N` = 0.25, `15N` = 0.25, `15S` = 0.25, `30S` = 0.25),
+                         weight = NULL, g = seq(0, 1.5, by = 0.1), at = c(2050L, 2100L),
+                         metric = "level", rate = 0.03, ssp = NULL, region = NULL, no_gains = FALSE,
+                         draws = TRUE, refine = TRUE, tol = 0.01, verbose = TRUE) {
+  stopifnot(metric %in% c("level", "npv"), all(is.finite(g)), all(g >= 0))
+  grid <- sort(unique(c(0, g)))
+  at <- as.integer(at)
+  stopifnot(all(at >= PROJECTION_FROM & at <= PROJECTION_TO))
+  model <- spec$model
+  weight <- weight %||% model$weight %||% "population"
+  mix <- cider_mix(cider, cider_model, fractions, weight)
+  bg <- scen_data$gmt[scen_data$gmt$scenario == scenario, ]
+  background <- stats::setNames(bg$median, bg$year)
+  horizon <- model$horizon %||% c(1970L, 2023L)
+  reference <- mean(background[as.character(seq(horizon[[1]], horizon[[2]]))])
+  on <- as.integer(names(background)) >= PROJECTION_FROM
+  years <- seq(PROJECTION_FROM, PROJECTION_TO)
+  warming <- stats::setNames(unname(background[as.character(at)]) - reference, at)
+  components <- names(SAI_EFFICACY_COMPONENTS)
+
+  # The damage (% of GDP, positive a loss) at each year of `at` of global losses
+  # `x` (by year; a vector, or years x draws).
+  damage_at <- function(x, gdp) {
+    x <- as.matrix(x)
+    t(vapply(at, function(a) {
+      if (metric == "level") return(-x[years == a, ])
+      k <- years <= a
+      d <- gdp[k] * (1 + rate)^-(years[k] - PROJECTION_FROM)
+      -colSums(d * x[k, , drop = FALSE]) / sum(d)
+    }, numeric(ncol(x))))
+  }
+  evaluated <- list()
+  last <- NULL
+  evaluate <- function(gi) {
+    key <- sprintf("%.8f", gi)
+    if (!is.null(evaluated[[key]])) return(invisible(evaluated[[key]]))
+    if (verbose) message(sprintf("  g = %.3f", gi))
+    gmt <- background
+    gmt[on] <- background[on] - gi * (background[on] - reference)
+    r <- project_setting(spec, scen_data, scenario, ssp, gmt = gmt, no_gains = no_gains, region = region,
+                         sai = list(pattern = mix$pattern, background = background), keep_draws = draws)
+    gdp <- unname(r$world_gdp)
+    out <- list(g = gi,
+                point = lapply(SAI_EFFICACY_COMPONENTS, function(k) drop(damage_at(r$global_by[[k]]$estimate, gdp))),
+                draws = if (draws) lapply(SAI_EFFICACY_COMPONENTS, function(k) damage_at(r$draws[[k]], gdp)))
+    evaluated[[key]] <<- out
+    last <<- r
+    invisible(out)
+  }
+  for (gi in grid) evaluate(gi)
+  E_of <- function(e, comp, j) {
+    d0 <- evaluated[[sprintf("%.8f", 0)]]$point[[comp]][[j]]
+    if (!(d0 > 0)) NA_real_ else e$point[[comp]][[j]] / d0
+  }
+  # The search for g* of the total at each year: between the grid neighbours
+  # of the grid minimum.
+  if (refine) {
+    for (j in seq_along(at)) {
+      E_grid <- vapply(grid, function(gi) E_of(evaluated[[sprintf("%.8f", gi)]], "total", j), 0)
+      if (!all(is.finite(E_grid))) next
+      i <- which.min(E_grid)
+      if (i == 1L || i == length(grid)) next
+      stats::optimize(function(gi) E_of(evaluate(gi), "total", j),
+                      c(grid[[i - 1L]], grid[[i + 1L]]), tol = tol)
+    }
+  }
+  ev <- evaluated[order(vapply(evaluated, `[[`, 0, "g"))]
+  gs <- vapply(ev, `[[`, 0, "g")
+  on_grid <- gs %in% grid
+  base <- evaluated[[sprintf("%.8f", 0)]]
+
+  # E at each draw: g x draws, for year j and component comp.
+  E_draws <- function(comp, j) {
+    d0 <- base$draws[[comp]][j, ]
+    d0[!(d0 > 0)] <- NA
+    t(vapply(ev, function(e) e$draws[[comp]][j, ] / d0, numeric(length(d0))))
+  }
+  q <- function(x, p) if (all(!is.finite(x))) NA_real_ else stats::quantile(x, p, names = FALSE, na.rm = TRUE)
+  angle <- function(E) ifelse(is.finite(E) & E >= 0, 180 / pi * asin(sqrt(pmin(E, 1))), NA_real_)
+  # The RVM by least squares on the grid points.
+  rvm_fit <- function(gg, E) {
+    ok <- is.finite(E)
+    gg <- gg[ok]; E <- E[ok]
+    if (length(gg) < 3L) return(list(kappa = NA_real_, theta = NA_real_, rmse = NA_real_, flag = "too few points"))
+    X <- cbind(gg^2, -2 * gg)
+    co <- stats::lm.fit(X, E - 1)$coefficients
+    b <- co[[1]]; a <- co[[2]]
+    if (!is.finite(b) || b <= 0) {
+      return(list(kappa = NA_real_, theta = NA_real_, rmse = NA_real_, flag = "E(g) not convex: no RVM parabola"))
+    }
+    kappa <- sqrt(b)
+    cos_theta <- a / kappa
+    flag <- NA_character_
+    if (cos_theta > 1) {
+      kappa <- stats::optimize(function(k) sum((E - (1 - k * gg)^2)^2), c(0, 10))$minimum
+      cos_theta <- 1
+      flag <- "theta at its bound 0 (E(g) reaches below a perfect parabola)"
+    } else if (cos_theta < -1) {
+      cos_theta <- -1
+      flag <- "theta at its bound 180"
+    }
+    fitted <- 1 + kappa^2 * gg^2 - 2 * kappa * gg * cos_theta
+    list(kappa = kappa, theta = 180 / pi * acos(cos_theta), rmse = sqrt(mean((E - fitted)^2)), flag = flag)
+  }
+
+  curve <- list()
+  fit <- list()
+  for (comp in components) for (j in seq_along(at)) {
+    d0 <- base$point[[comp]][[j]]
+    damage <- vapply(ev, function(e) e$point[[comp]][[j]], 0)
+    E <- if (d0 > 0) damage / d0 else rep(NA_real_, length(ev))
+    Ed <- if (draws) E_draws(comp, j)
+    f <- if (d0 > 0) rvm_fit(gs[on_grid], E[on_grid]) else
+      list(kappa = NA_real_, theta = NA_real_, rmse = NA_real_, flag = "no damage without geoengineering (D(0) <= 0)")
+    cos_local <- (1 + f$kappa^2 * gs^2 - E) / (2 * f$kappa * gs)
+    theta_local <- ifelse(gs > 0 & is.finite(cos_local) & abs(cos_local) <= 1, 180 / pi * acos(cos_local), NA_real_)
+    curve[[length(curve) + 1L]] <- data.frame(
+      component = comp, at = at[[j]], warming = warming[[j]], g = gs, on_grid = on_grid, damage = damage, E = E,
+      E_low = if (draws) apply(Ed, 1, q, 0.025) else NA_real_,
+      E_high = if (draws) apply(Ed, 1, q, 0.975) else NA_real_,
+      theta_local = theta_local)
+    # The optimum over the evaluated g (searched for the total only: for T and
+    # P the best grid point or search point).
+    i <- if (any(is.finite(E))) which.min(E) else NA_integer_
+    flag <- f$flag
+    E_min <- if (is.na(i)) NA_real_ else E[[i]]
+    if (is.finite(E_min) && E_min < 0) flag <- paste(c(na.omit(flag), "E_min < 0: overcooling gains, no angle"), collapse = "; ")
+    if (!is.na(i) && i == length(gs)) flag <- paste(c(na.omit(flag), "g* at the top of the grid"), collapse = "; ")
+    d_min <- if (draws) apply(Ed, 2, function(x) if (all(!is.finite(x))) NA_real_ else min(x, na.rm = TRUE))
+    d_g <- if (draws) apply(Ed, 2, function(x) if (all(!is.finite(x))) NA_real_ else gs[which.min(x)])
+    fit[[length(fit) + 1L]] <- data.frame(
+      component = comp, at = at[[j]], warming = warming[[j]], damage_0 = d0,
+      kappa = f$kappa, theta = f$theta, rmse = f$rmse,
+      g_star = if (is.na(i)) NA_real_ else gs[[i]],
+      g_star_low = if (draws) q(d_g, 0.025) else NA_real_, g_star_high = if (draws) q(d_g, 0.975) else NA_real_,
+      E_min = E_min, theta_eff = angle(E_min),
+      # (A draw whose best g brings gains, E_min < 0, counts as angle 0.)
+      theta_eff_low = if (draws) angle(pmax(q(d_min, 0.025), 0)) else NA_real_,
+      theta_eff_high = if (draws) angle(q(d_min, 0.975)) else NA_real_,
+      refined = comp == "total" && refine, flag = if (length(flag)) flag else NA_character_)
+  }
+  curve <- do.call(rbind, curve)
+  fit <- do.call(rbind, fit)
+  belaia <- fit[fit$component == "total", c("at", "warming", "theta_eff", "theta_eff_low", "theta_eff_high",
+                                            "kappa", "theta", "rmse", "g_star")]
+  list(curve = curve, fit = fit, homogeneity = sai_homogeneity(curve[curve$on_grid, ]), belaia = belaia,
+       meta = list(scenario = scenario, ssp = last$ssp, cider_model = cider_model, fractions = mix$fractions,
+                   shares = mix$shares, tg_per_c = mix$tg_per_c, weight = weight, metric = metric,
+                   rate = if (metric == "npv") rate, reference = reference, horizon = horizon, at = at,
+                   grid = grid, n_evaluations = length(ev), n = last$n, coverage = last$coverage,
+                   sai_fallback = last$sai_fallback, no_gains = isTRUE(no_gains), region = region,
+                   n_draws = if (draws) ncol(base$draws$total)))
+}
+
+# The efficacy angle year by year, as Moreno-Cruz, Ricke and Keith (2012): the
+# angle between the climate response to greenhouse gases and to geoengineering,
+# vectors over countries i and variables v, with the inner product
+#   <S, K> = sum_i w_i(t) sum_v S_iv(t) K_iv(t),
+#   cos theta(t) = <S, K> / sqrt(<S, S> <K, K>),  kappa(t) = sqrt(<K, K> / <S, S>).
+# w_i(t): the country's share of the SSP GDP in year t. The coordinates are
+# the change per C of global change (S: the CMIP6 pattern, t_slope and
+# p_rel_slope; K: the CIDER mix of `fractions`, t_sai and p_sai; a country
+# without a CIDER pattern keeps the CMIP6 one) in impact units: times the
+# impact function's effect on growth of a one-year deviation of the variable
+# (log points per C, or per m a year of P), at the country's state in year t:
+# income and share as the projection (following the SSP from their trailing
+# means), the long-run climate shifted as the projection shifts it under the
+# background warming (`state_g`: under the warming with geoengineering g
+# instead), the side of the arms of the background change (warm, and wet or
+# dry), the effect of a deviation of `step` SD on that side over its size
+# (with quadratic arms the secant: the marginal effect at zero is the linear
+# arm's alone). The squared length is then the linearised damage, the sum of
+# the squared impacts as in the paper's assumption (b).
+# Returned: `path` by year: the background warming above the horizon climate,
+# theta (T and P), its residual sin^2 theta, kappa, g* = cos theta / kappa,
+# theta_T and theta_P (each variable alone, impact-weighted), theta_clim_T and
+# theta_clim_P (the plain climate vectors, C and relative P per C of global
+# change, GDP-weighted: Moreno-Cruz et al.'s measure), share_T (T's share of
+# <S, S>); `countries`: the coordinates and effects by country and year;
+# `meta`.
+sai_angle_path <- function(spec, scen_data, scenario, cider, cider_model = "mean",
+                           fractions = c(`30N` = 0.25, `15N` = 0.25, `15S` = 0.25, `30S` = 0.25),
+                           weight = NULL, ssp = NULL, step = 1, state_g = 0) {
+  model <- spec$model
+  weight <- weight %||% model$weight %||% "population"
+  ssp <- ssp %||% scen_data$ssp$of_scenario[[scenario]]
+  mix <- cider_mix(cider, cider_model, fractions, weight)
+  bg <- scen_data$gmt[scen_data$gmt$scenario == scenario, ]
+  background <- stats::setNames(bg$median, bg$year)
+  horizon <- model$horizon %||% c(1970L, 2023L)
+  reference <- mean(background[as.character(seq(horizon[[1]], horizon[[2]]))])
+  history <- seq(PROJECTION_FROM - 31L, PROJECTION_TO)
+  years <- seq(PROJECTION_FROM, PROJECTION_TO)
+  warming <- unname(background[as.character(history)]) - reference
+  # The warming of the state: the background, or with geoengineering g.
+  sai_change <- ifelse(history >= PROJECTION_FROM, -state_g * warming, 0)
+  window <- EXPLORER_WINDOWS[[model$window]]
+  inc_window <- model$inc_window %||% window
+  share_window <- model$share_window %||% window
+  follow_econ <- !isFALSE(spec$follow_econ)
+  follow_inc <- follows_baseline(spec$clim_mode) && follow_econ && is.finite(inc_window)
+  follow_share <- follows_baseline(spec$clim_mode) && follow_econ && is.finite(share_window)
+
+  ssp_gdp <- scen_data$ssp$gdp[scen_data$ssp$gdp$ssp == ssp & scen_data$ssp$gdp$year %in% years, ]
+  gdp_wide <- tapply(ssp_gdp$gdp, list(ssp_gdp$iso3, ssp_gdp$year), sum)
+  countries <- spec$units |>
+    dplyr::inner_join(scen_data$pattern[[model$weight %||% "population"]], by = c("GID_0" = "iso3")) |>
+    dplyr::filter(is.finite(t_slope), is.finite(p_rel_slope),
+                  GID_0 %in% rownames(gdp_wide)[stats::complete.cases(gdp_wide)])
+  if (!is.null(model$kap_mean)) countries <- dplyr::filter(countries, is.finite(capital))
+  m <- match(countries$GID_0, mix$pattern$iso3)
+  countries$t_sai <- mix$pattern$t_sai[m]
+  countries$p_sai <- mix$pattern$p_sai[m]
+  missing <- !is.finite(countries$t_sai) | !is.finite(countries$p_sai)
+  countries$t_sai[missing] <- countries$t_slope[missing]
+  countries$p_sai[missing] <- countries$p_rel_slope[missing]
+  gdp <- gdp_wide[countries$GID_0, as.character(years), drop = FALSE]
+  w <- sweep(gdp, 2, colSums(gdp), "/")
+
+  ssp_gdppc <- scen_data$ssp$gdppc[scen_data$ssp$gdppc$ssp == ssp, ]
+  ssp_share <- scen_data$ssp$share[scen_data$ssp$share$ssp == ssp, ]
+  income_history <- scen_data$history$income[[model$gdp]]
+  share_history <- scen_data$history$share
+  econ_path <- function(h, s, column, win) {
+    if (!nrow(h) || !nrow(s)) return(NULL)
+    p <- trailing_mean(chained_series(data.frame(year = h$year, value = h[[column]]),
+                                      data.frame(year = s$year, value = s[[column]])), years, win)
+    if (all(is.finite(p))) p
+  }
+  n_years <- length(years)
+  rows <- which(history >= PROJECTION_FROM)
+  # The effect on growth of a one-year deviation of `step` SD on side `side`
+  # (+1 or -1) of v, per unit of v (C, or m a year), in each year.
+  effect <- function(country, v, a, side, income, share) {
+    sd <- deviation_scale(model, country, v)
+    sd_mode_v <- if (identical(of_variable(model$units, v), "absolute")) "fixed" else spec$sd_mode
+    shift <- if (spec$clim_mode == "baseline") baseline_shift(a, window, PROJECTION_FROM)
+             else if (follows_baseline(spec$clim_mode)) {
+               spell_shift(a, window, PROJECTION_FROM, spell_rule_of(spec$clim_mode), trailing_sd(a, sd, window, sd_mode_v))
+             } else rep(0, n_years)
+    mods <- modifier_matrix(model, country, v, shift, income, share, cur = a[rows], lag = a[rows - 1])
+    x <- rep(side * step, n_years)
+    inputs <- if (isTRUE(model$both)) list(x = x, d = x) else x
+    off <- deviation_offset(model, country, v)
+    g <- growth_matrix(point_beta(model), model, v, plus_offset(inputs, off), mods, spec$cap)
+    if (off != 0) g <- g - growth_matrix(point_beta(model), model, v, offset_inputs(inputs, off), mods, spec$cap)
+    drop(g) / (side * step * sd)
+  }
+  out <- vector("list", nrow(countries))
+  for (i in seq_len(nrow(countries))) {
+    cn <- countries[i, ]
+    country <- list(GID_0 = cn$GID_0, mean_T = cn$mean_T, sd_T = cn$sd_T, mean_P = cn$mean_P, sd_P = cn$sd_P,
+                    income = cn$income, share = cn$share, capital = cn$capital)
+    a <- list(TM = stats::setNames(cn$t_slope * warming + cn$t_sai * sai_change, history),
+              RR = stats::setNames(cn$mean_P * (cn$p_rel_slope * warming + cn$p_sai * sai_change), history))
+    income <- if (follow_inc) {
+      econ_path(income_history[income_history$iso3 == cn$GID_0, ], ssp_gdppc[ssp_gdppc$iso3 == cn$GID_0, ],
+                "gdppc", inc_window)
+    }
+    share <- if (follow_share) {
+      econ_path(share_history[share_history$iso3 == cn$GID_0, ], ssp_share[ssp_share$iso3 == cn$GID_0, ],
+                "share", share_window)
+    }
+    side_T <- if (cn$t_slope >= 0) 1 else -1
+    side_P <- if (cn$p_rel_slope >= 0) 1 else -1
+    beta_T <- effect(country, "TM", a$TM, side_T, income, share)
+    beta_P <- effect(country, "RR", a$RR, side_P, income, share)
+    out[[i]] <- data.frame(iso3 = cn$GID_0, year = years, gdp_share = w[i, ],
+                           beta_T = beta_T, beta_P = beta_P,
+                           S_T = beta_T * cn$t_slope, K_T = beta_T * cn$t_sai,
+                           S_P = beta_P * cn$mean_P * cn$p_rel_slope, K_P = beta_P * cn$mean_P * cn$p_sai,
+                           clim_S_T = cn$t_slope, clim_K_T = cn$t_sai,
+                           clim_S_P = cn$p_rel_slope, clim_K_P = cn$p_sai, cider = !missing[i])
+  }
+  cd <- do.call(rbind, out)
+  angle <- function(s, k, wt) {
+    180 / pi * acos(pmin(1, pmax(-1, sum(wt * s * k) / sqrt(sum(wt * s^2) * sum(wt * k^2)))))
+  }
+  path <- do.call(rbind, lapply(split(cd, cd$year), function(d) {
+    ss <- sum(d$gdp_share * (d$S_T^2 + d$S_P^2))
+    kk <- sum(d$gdp_share * (d$K_T^2 + d$K_P^2))
+    sk <- sum(d$gdp_share * (d$S_T * d$K_T + d$S_P * d$K_P))
+    cos_theta <- sk / sqrt(ss * kk)
+    kappa <- sqrt(kk / ss)
+    data.frame(year = d$year[1], warming = warming[history == d$year[1]],
+               theta = 180 / pi * acos(min(1, max(-1, cos_theta))), residual = 1 - cos_theta^2,
+               kappa = kappa, g_star = cos_theta / kappa,
+               theta_T = angle(d$S_T, d$K_T, d$gdp_share), theta_P = angle(d$S_P, d$K_P, d$gdp_share),
+               theta_clim_T = angle(d$clim_S_T, d$clim_K_T, d$gdp_share),
+               theta_clim_P = angle(d$clim_S_P, d$clim_K_P, d$gdp_share),
+               share_T = sum(d$gdp_share * d$S_T^2) / ss)
+  }))
+  rownames(path) <- NULL
+  list(path = path, countries = cd,
+       meta = list(scenario = scenario, ssp = ssp, cider_model = cider_model, fractions = mix$fractions,
+                   shares = mix$shares, tg_per_c = mix$tg_per_c, weight = weight, step = step, state_g = state_g,
+                   reference = reference, n = nrow(countries), sai_fallback = sum(missing),
+                   followed = c(income = follow_inc, share = follow_share)))
+}
+
+# Does E depend on g only? For each g and component of `curve` (sai_efficacy()
+# curves, possibly of several scenarios stacked; the rows at the same g and
+# component compared): E at the lowest and the highest warming level, its
+# range over the levels and the warming levels spanned. A range near zero
+# supports one E(G/C) at every warming level, as in the paper.
+sai_homogeneity <- function(curve) {
+  keys <- unique(curve[, c("component", "g")])
+  do.call(rbind, lapply(seq_len(nrow(keys)), function(i) {
+    d <- curve[curve$component == keys$component[i] & abs(curve$g - keys$g[i]) < 1e-9 & is.finite(curve$E), ]
+    if (!nrow(d)) return(NULL)
+    d <- d[order(d$warming), ]
+    data.frame(component = keys$component[i], g = keys$g[i], n_levels = nrow(d),
+               warming_low = d$warming[1], warming_high = d$warming[nrow(d)],
+               E_at_low = d$E[1], E_at_high = d$E[nrow(d)], E_range = max(d$E) - min(d$E))
+  }))
+}
+
 # Cumulative sums down the rows of a matrix (each column a path).
 cumsum_rows <- function(m) {
   if (nrow(m) > 1) for (i in 2:nrow(m)) m[i, ] <- m[i - 1, ] + m[i, ]
