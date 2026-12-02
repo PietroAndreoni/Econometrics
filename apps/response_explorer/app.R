@@ -33,6 +33,8 @@ source(file.path(APP_DIR, "R", "exposure.R"), local = environment())
 source(file.path(APP_DIR, "R", "guide.R"), local = environment())
 # The "By characteristic" page.
 source(file.path(APP_DIR, "R", "moderation.R"), local = environment())
+# The cross-validation of the settings' models (Coefficients page).
+source(file.path(APP_DIR, "R", "cv.R"), local = environment())
 EXPOSURE_P_EDGES <- if (exposure_available("RR")) exposure_hist("pre")$lo else c(0, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20)
 EXPOSURE_P_PCT <- local({
   p <- if (exposure_available("RR")) exposure_hist("pre")$pct$wet$probs else c(0.9, 0.95, 0.99, 0.999)
@@ -1598,7 +1600,21 @@ ui <- page_navbar(
     card(card_header("Each setting's model: specification, coefficients, fit and joint tests"),
          withMathJax(uiOutput("spec_math")),
          tableOutput("coef_table"),
-         uiOutput("coef_notes"))
+         uiOutput("coef_notes")),
+    card(card_header("Out-of-sample performance: cross-validation of the settings' models (Newell et al. 2021)"),
+         layout_columns(
+           col_widths = c(2, 2, 2, 2, 2, 2),
+           numericInput("cv_train", "Training window (years)", CV_DEFAULTS$train, min = 10, max = 40, step = 1),
+           numericInput("cv_test", "Test window (years)", CV_DEFAULTS$test, min = 1, max = 10, step = 1),
+           numericInput("cv_windows", "Forecast / backcast windows", CV_DEFAULTS$windows, min = 1, max = 10, step = 1),
+           numericInput("cv_k", "K-fold: K", CV_DEFAULTS$k, min = 2, max = 20, step = 1),
+           selectInput("cv_alpha", "Confidence set level", c("95%" = 0.05, "90%" = 0.10), selected = CV_DEFAULTS$alpha),
+           numericInput("cv_boot", "Bootstrap draws", CV_DEFAULTS$boot, min = 200, max = 5000, step = 100)),
+         actionButton("cv_run", "Run the cross-validation", class = "btn-primary", width = "fit-content"),
+         uiOutput("cv_status"),
+         tableOutput("cv_table"),
+         plotOutput("cv_plot", height = "340px"),
+         uiOutput("cv_notes"))
   ),
   nav_panel(
     "Climate scenarios",
@@ -1876,7 +1892,8 @@ server <- function(input, output, session) {
     # (The models of the shown settings: those a shown country uses.)
     for (s in settings[isolate(used_settings())]) {
       m <- tryCatch(isolate(s$spec())$model, error = function(e) NULL)
-      if (!is.null(m$key)) models[[m$key]] <- m
+      # (Without the design of the cross-validation: refitted when needed.)
+      if (!is.null(m$key)) models[[m$key]] <- utils::modifyList(m, list(cv_design = NULL))
     }
     x <- list(name = gsub("[^A-Za-z0-9 _.-]", "_", name), saved = Sys.time(), inputs = values,
               settings = lapply(settings, function(s) list(inputs = isolate(s$model_inputs()), label = isolate(s$label()))),
@@ -2351,6 +2368,154 @@ server <- function(input, output, session) {
       "drop rows) or with another outcome the models are not compared."))
   )
   output$coef_notes <- renderUI(coef_notes())
+
+  # Cross-validation of the shown settings' models (R/cv.R), on the button; the
+  # results are kept by the models and options. A model without its design (from
+  # an app snapshot) is refitted.
+  cv_cache <- new.env()
+  cv_options <- reactive(list(train = as.integer(input$cv_train), test = as.integer(input$cv_test),
+                              windows = as.integer(input$cv_windows), k = as.integer(input$cv_k),
+                              alpha = as.numeric(input$cv_alpha), boot = as.integer(input$cv_boot)))
+  cv_key_of <- function(sp, opt) paste(c(vapply(sp, function(s) s$model$key, ""), unlist(opt)), collapse = " || ")
+  cv_result <- eventReactive(input$cv_run, {
+    sp <- specs()
+    opt <- cv_options()
+    validate(need(all(vapply(opt, function(x) length(x) == 1 && is.finite(x), TRUE)), "Fill in every option."))
+    key <- cv_key_of(sp, opt)
+    if (is.null(cv_cache[[key]])) {
+      models <- lapply(sp, function(s) {
+        m <- s$model
+        if (is.null(m$cv_design)) {
+          rm(list = m$key, envir = model_cache)
+          m <- explorer_model(s$options, EXPLORER)
+        }
+        m
+      })
+      cv_cache[[key]] <- withProgress(message = "Cross-validating the settings' models...", value = 0.5,
+                                      list(groups = cv_run(models, opt), specs = sp, key = key, opt = opt))
+    }
+    cv_cache[[key]]
+  })
+  output$cv_status <- renderUI({
+    if (!input$cv_run) return(helpText("Refits each shown setting's model about 30 times (a few seconds per setting)."))
+    r <- cv_result()
+    if (!identical(r$key, cv_key_of(specs(), cv_options()))) {
+      helpText(tags$b("The settings or options changed since the run: run it again to update."))
+    }
+  })
+  cv_table <- function(r) {
+    sp <- r$specs
+    pct <- function(x) sprintf("%.2f%%", 100 * x)
+    cells <- vector("list", length(sp))
+    for (g in r$groups) {
+      for (j in seq_along(g$models)) {
+        i <- g$models[[j]]
+        s <- sp[[i]]
+        first <- sp[[g$models[[1]]]]
+        out <- c(Setting = htmltools::htmlEscape(s$label),
+                 `Compared on` = sprintf("%s, %s: %s country-years shared, %d countries%s",
+                                         s$model$gdp, if (level_outcome(s$model)) OUTCOME_SHORT[["lgdp"]] else paste("growth of", OUTCOME_SHORT[[s$model$outcome %||% "log"]]),
+                                         format(g$rows, big.mark = ","), g$countries,
+                                         if (length(g$models) == 1) " (no other setting on this GDP source and outcome)" else ""))
+        if ((s$model$convergence %||% "none") != "none") {
+          out["Note"] <- "Convergence control: predicts with the observed GDP of the year before (one year ahead)."
+        }
+        for (sc in names(CV_SCHEMES)) {
+          x <- g$schemes[[sc]]
+          pm <- x$per_model[[j]]
+          lab <- CV_SCHEMES[[sc]]
+          yes_no <- function(p) {
+            if (!is.finite(p)) return("")
+            sprintf("%s (p = %.2f)", if (p >= r$opt$alpha) "<b>in</b>" else "out", p)
+          }
+          against <- if (j == 1) "" else {
+            a <- x$against_first[[j]]
+            if (is.na(a$p)) a$verdict else sprintf("%s (p = %.2f)", a$verdict, a$p)
+          }
+          out[paste0(lab, ": test rows")] <- sprintf("%s (%d countries)", format(x$n, big.mark = ","), x$countries)
+          out[paste0(lab, ": RMSE")] <- sprintf("%.4f<br><span style='color:%s'>(%.4f)</span>", pm$rmse, INK_MUTED, pm$rmse_se)
+          out[paste0(lab, ": RMSE without the weather terms")] <- sprintf("%.4f", pm$rmse0)
+          out[paste0(lab, ": gain from the weather terms")] <-
+            sprintf("%s <span style='color:%s'>(%s)</span><br>%s (p = %.2f)", pct(pm$gain), INK_MUTED, pct(pm$gain_se),
+                    pm$gain_verdict, pm$gain_p)
+          out[paste0(lab, ": against the first setting compared")] <- against
+          out[paste0(lab, ": in the confidence set")] <- yes_no(x$mcs[[j]])
+          out[paste0(lab, ": its no-weather model in the set")] <- yes_no(x$bench_mcs[[j]])
+        }
+        cells[[i]] <- out
+      }
+    }
+    rows <- unique(unlist(lapply(cells, names)))
+    rows <- c(intersect(c("Setting", "Compared on", "Note"), rows), setdiff(rows, c("Setting", "Compared on", "Note")))
+    columns <- lapply(cells, function(x) {
+      v <- unname(x[rows])
+      v[is.na(v)] <- ""
+      v
+    })
+    names(columns) <- vapply(sp, function(s) sprintf("<span style='color:%s'>●</span> Setting %d", SETTING_COLOURS[s$n], s$n), "")
+    data.frame(Measure = rows, columns, check.names = FALSE)
+  }
+  output$cv_table <- renderTable(cv_table(cv_result()), striped = TRUE, spacing = "s", align = "l", sanitize.text.function = function(x) x)
+  output$cv_plot <- renderPlot({
+    r <- cv_result()
+    sp <- r$specs
+    d <- do.call(rbind, lapply(r$groups, function(g) do.call(rbind, lapply(names(CV_SCHEMES), function(sc) {
+      do.call(rbind, lapply(seq_along(g$models), function(j) {
+        pm <- g$schemes[[sc]]$per_model[[j]]
+        s <- sp[[g$models[[j]]]]
+        data.frame(setting = s$label, scheme = CV_SCHEMES[[sc]],
+                   metric = c("RMSE (log points)", "Gain from the weather terms (%)"),
+                   estimate = c(pm$rmse, 100 * pm$gain), se = c(pm$rmse_se, 100 * pm$gain_se))
+      }))
+    }))))
+    labels <- vapply(sp, `[[`, "", "label")
+    d$setting <- factor(d$setting, levels = labels)
+    d$scheme <- factor(d$scheme, levels = CV_SCHEMES)
+    d$metric <- factor(d$metric, levels = unique(d$metric))
+    zero <- data.frame(metric = factor(levels(d$metric)[2], levels = levels(d$metric)), y = 0)
+    dodge <- position_dodge(width = 0.6)
+    ggplot(d, aes(scheme, estimate, colour = setting)) +
+      geom_hline(data = zero, aes(yintercept = y), colour = INK_MUTED, linewidth = 0.4) +
+      geom_errorbar(aes(ymin = estimate - 1.96 * se, ymax = estimate + 1.96 * se), width = 0, linewidth = 0.8,
+                    position = dodge) +
+      geom_point(size = 2.6, position = dodge) +
+      facet_wrap(~metric, scales = "free_y") +
+      scale_colour_manual(values = stats::setNames(SETTING_COLOURS[vapply(sp, `[[`, 0, "n")], labels), name = NULL,
+                          labels = wrap_label) +
+      labs(x = NULL, y = NULL, subtitle = "Bars: 95% CI, SEs clustered by country.") +
+      theme_explorer() +
+      theme(strip.text = element_text(colour = INK_MUTED, size = 11, hjust = 0))
+  }, bg = SURFACE)
+  output$cv_notes <- renderUI(tags$ul(
+    class = "small",
+    tags$li(paste(
+      "Schemes (Newell, Prest and Sexton 2021): forecast trains on a window of years and tests on the years",
+      "right after it, the windows rolling back from the last year; backcast tests on the years before",
+      "each training window, rolling forward from the first year; K-fold tests on K random folds of",
+      "country-years. Countries with fewer than", CV_MIN_YEARS, "training years are left out of that split.")),
+    tags$li(paste(
+      "Fixed effects: a test year has no year effect of its own in the forecast and backcast, so there",
+      "the outcome and every term are first demeaned by the model's effects on all its rows (unit trends",
+      "kept as unit-specific regressors, estimated on the training window and extrapolated), and the",
+      "error is that of the demeaned outcome; only settings with the same effects are compared there.",
+      "K-fold refits the model with its effects and predicts with them. A control never seen in a",
+      "training window (the Soviet and Yugoslav collapse-year dummies) is left out there, and so are",
+      "the test rows of its event.")),
+    tags$li(paste(
+      "Settings on the same GDP source and outcome are compared on the country-years they all have",
+      "(refitted there), and on the test rows they all predict. RMSE: of the outcome, SE in brackets.",
+      "Gain from the weather terms: 1 - MSE / MSE of the same model without its deviation terms",
+      "(effects, controls and level terms kept), SE in brackets; the test of equal MSE is clustered by",
+      "country (5%): better, worse or indifferent. Against the first setting compared: the same test.")),
+    tags$li(paste(
+      "Confidence set: the Model Confidence Set (Hansen, Lunde and Nason 2011; T_max rule) over the",
+      "settings and their no-weather models, bootstrapping countries; in it when its MCS p-value is at",
+      "least the level's alpha. In the forecast and backcast, one set for each kind of effects.")),
+    tags$li(paste(
+      "Characteristics fixed over the horizon (long-run climate and income) and the horizon baseline are",
+      "computed on all the years, test years included, as the paper's demeaning; trailing ones use only",
+      "the years before. A convergence control predicts with the observed GDP of the year before."))
+  ))
 
   # Warnings for each setting: characteristics outside the countries of its
   # sample, and a shift beyond the deviations in the data.
