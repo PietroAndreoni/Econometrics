@@ -192,6 +192,20 @@ warming_rate <- function(years, g) {
 # The option of the world aggregate without gains (R/projection.R no_gains).
 NO_GAINS_LABEL <- paste("Ignore gains in the world aggregate: a country whose GDP gains counts at its",
                         "baseline GDP (zero effect; the maps and country results unchanged)")
+# The termination projections with the marginal effect capped at the support
+# (R/response.R arm_value()): each setting's model with the support edges of
+# its deviations (the setting's support, 1st and 99th percentiles in the data).
+SUPPORT_CAP_LABEL <- paste("Cap the marginal effect at the sample support: beyond the 1st and 99th percentiles of",
+                           "the deviations in the data the response goes on linearly, with its slope at the edge",
+                           "(quadratic arms; linear arms unchanged)")
+with_support_cap <- function(s) {
+  edges <- lapply(c(TM = "TM", RR = "RR"), function(v) {
+    q <- s$support[s$support$variable == v, , drop = FALSE]
+    if (nrow(q)) c(q$q01[[1]], q$q99[[1]])
+  })
+  s$model$support_edge <- Filter(Negate(is.null), edges)
+  s
+}
 # What the geoengineering page can compare side by side (each alternative takes
 # the place of that option, the others as set).
 TS_COMPARE_CHOICES <- c("Nothing" = "none", "Background forcings" = "forcing",
@@ -1353,8 +1367,7 @@ setting_server <- function(id, n, default_country, first = NULL) {
       # The user's name of the setting (empty: none; the charts of the
       # countries then say "Setting n").
       user_label <- trimws(input$label %||% "")
-      list(n = n, label = if (nzchar(user_label)) user_label else auto, user_label = user_label, uses_kap = uses_kap,
-           model = explorer_model(list(gdp = input$gdp, climate = input$climate, weight = weight,
+      options <- list(gdp = input$gdp, climate = input$climate, weight = weight,
                                        units = units_v,
                                        baseline = input$baseline, exposure = exposure,
                                        style = input$style %||% "simple",
@@ -1364,8 +1377,9 @@ setting_server <- function(id, n, default_country, first = NULL) {
                                        moderators = moderators, spell_rule = spell_rule, share_trailing = share_trailing,
                                        dev_sd = dev_sd,
                                        outcome = outcome, income_form = income$income_form, xi = income$xi,
-                                       controls = controls, outliers = outliers, low_threshold = low_threshold),
-                                  EXPLORER),
+                                       controls = controls, outliers = outliers, low_threshold = low_threshold)
+      list(n = n, label = if (nzchar(user_label)) user_label else auto, user_label = user_label, uses_kap = uses_kap,
+           model = explorer_model(options, EXPLORER), options = options,
            sd_mode = sd_mode, clim_mode = clim_mode, cap = cap,
            # The support of the deviations the model uses, each variable's from
            # its own units and demeaning (symmetric or without unit effects:

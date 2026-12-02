@@ -133,25 +133,38 @@ N_DRAWS <- 2000
 
 # Value of an arm term (column suffix) at deviation x (SD); "_sym" and "_sym2"
 # are the unsplit deviation and its square (symmetric models).
-arm_value <- function(suffix, x) {
+# `edge`: NULL, or the support of the deviations c(low, high) (projections
+# with the marginal effect capped at the support): beyond an edge e each
+# squared arm goes on along its tangent there, e^2 + 2 e (|x| - e), so the
+# response goes on linearly with its slope at the edge (unchanged inside).
+arm_value <- function(suffix, x, edge = NULL) {
+  sq <- function(z, e) if (is.null(e)) z^2 else ifelse(z > e, e^2 + 2 * e * (z - e), z^2)
+  hi <- if (!is.null(edge)) edge[[2]]
+  lo <- if (!is.null(edge)) -edge[[1]]
   switch(suffix,
          "_pos" = pmax(x, 0), "_neg" = pmax(-x, 0),
-         "_pos2" = pmax(x, 0)^2, "_neg2" = pmax(-x, 0)^2,
-         "_sym" = x, "_sym2" = x^2,
+         "_pos2" = sq(pmax(x, 0), hi), "_neg2" = sq(pmax(-x, 0), lo),
+         "_sym" = x, "_sym2" = if (is.null(edge)) x^2 else ifelse(x >= 0, sq(pmax(x, 0), hi), sq(pmax(-x, 0), lo)),
          stop("Unknown arm ", suffix))
+}
+# The support edges c(low, high) of model's deviations of variable v for its
+# terms of the unit (none for those of the first difference):
+# model$support_edge[[v]], set only for projections capped at the support.
+support_edge <- function(model, v, diff = FALSE) {
+  if (isTRUE(diff)) NULL else model$support_edge[[v]]
 }
 # The arm term `suffix` of deviations x (a vector, or a list of them, see
 # term_inputs()) for the terms of the unit or of its first difference (`diff`).
 # Deviations held through spells come in pairs: x (d) for the warm or wet
 # side, x_neg (d_neg) for the cold or dry side (spell_deviations()); the
 # unsplit terms then join the two sides.
-arm_of <- function(x, suffix, diff = FALSE) {
-  if (!is.list(x) || is.null(x$x_neg)) return(arm_value(suffix, term_inputs(x, diff)))
+arm_of <- function(x, suffix, diff = FALSE, edge = NULL) {
+  if (!is.list(x) || is.null(x$x_neg)) return(arm_value(suffix, term_inputs(x, diff), edge))
   up <- term_inputs(x, diff)
   down <- if (diff) x$d_neg else x$x_neg
   joined <- function() pmax(up, 0) - pmax(-down, 0)
-  switch(suffix, "_pos" = , "_pos2" = arm_value(suffix, up), "_neg" = , "_neg2" = arm_value(suffix, down),
-         "_sym" = joined(), "_sym2" = joined()^2, stop("Unknown arm ", suffix))
+  switch(suffix, "_pos" = , "_pos2" = arm_value(suffix, up, edge), "_neg" = , "_neg2" = arm_value(suffix, down, edge),
+         "_sym" = joined(), "_sym2" = arm_value("_sym2", joined(), edge), stop("Unknown arm ", suffix))
 }
 # The deviations a model enters for the spell deviations `up` and `down` (as
 # model_deviations(), for each side): list(x, x_neg) and with a first
@@ -365,7 +378,7 @@ deviation_weights <- function(model, v, x, modifiers, years = NULL, lags = NULL)
   for (k in intersect(unique(st$lag[st$variable == v]), lags %||% st$lag)) {
     at <- lagged_inputs(x, mods, k, years)
     for (j in which(st$variable == v & st$lag == k)) {
-      G[, j] <- arm_of(at$x, st$suffix[[j]], st$diff[[j]]) *
+      G[, j] <- arm_of(at$x, st$suffix[[j]], st$diff[[j]], support_edge(model, v, st$diff[[j]])) *
         (if (is.na(st$modifier[[j]])) 1 else at$mods[, st$modifier[[j]]]) *
         (if (st$scaled[[j]]) at$mods[, paste0("idol_", v)] else 1) *
         (if (is.na(st$expo[[j]])) 1 else at$mods[, st$expo[[j]]])
@@ -468,7 +481,7 @@ growth_matrix <- function(beta, model, v, x, modifiers, cap, paired = FALSE, yea
       x_k <- term_inputs(at$x, block$diff[[1]])
       for (suffix in unique(block$suffix)) {
         terms <- block[block$suffix == suffix, ]
-        a <- arm_of(at$x, suffix, block$diff[[1]])
+        a <- arm_of(at$x, suffix, block$diff[[1]], support_edge(model, v, block$diff[[1]]))
         own_term <- terms$term[is.na(terms$modifier)]
         own <- if (!length(own_term)) zero else if (paired) beta[, own_term, drop = FALSE] else {
           matrix(beta[, own_term], nrow = n, ncol = nrow(beta), byrow = TRUE)
