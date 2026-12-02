@@ -1734,7 +1734,8 @@ ui <- page_navbar(
         selectInput("ts_noise", "Natural variability (each country's detrended historical T and P)",
                     VARIABILITY_CHOICES, selected = "none"),
         selectInput("ts_noise_n", "Noise paths", NOISE_PATH_CHOICES, selected = "200"),
-        checkboxInput("ts_no_gains", NO_GAINS_LABEL, value = FALSE)
+        tagList(checkboxInput("ts_no_gains", NO_GAINS_LABEL, value = FALSE),
+                checkboxInput("ts_support_cap", SUPPORT_CAP_LABEL, value = FALSE))
       ),
       div(class = "d-flex align-items-center gap-3 mb-2",
           actionButton("run_termination", "Run the geoengineering scenarios", class = "btn-primary"),
@@ -2991,12 +2992,12 @@ server <- function(input, output, session) {
          years = sort(as.integer(input$ts_years)), tau = v1$tau, economy = v1$economy, sai = v1$sai,
          cider_model = x$model, fractions = x$fractions,
          compare = x$compare, variants = x$variants, noise = noise_of(input$ts_noise, input$ts_noise_n),
-         no_gains = isTRUE(input$ts_no_gains))
+         no_gains = isTRUE(input$ts_no_gains), support_cap = isTRUE(input$ts_support_cap))
   })
-  ts_key <- function(sp, variants, held, years, noise, no_gains, cider) {
+  ts_key <- function(sp, variants, held, years, noise, no_gains, cider, support_cap = FALSE) {
     paste(c(vapply(sp, function(s) paste(s$label, s$model$key, s$sd_mode, s$clim_mode, paste(s$cap, collapse = "/")), ""),
             vapply(variants, function(v) paste(v$forcing, v$economy, v$tau, v$sai), ""), held, years, noise_key(noise), no_gains,
-            cider),
+            cider, if (isTRUE(support_cap)) "support cap"),
           collapse = " || ")
   }
   ts_status <- function() {
@@ -3005,16 +3006,18 @@ server <- function(input, output, session) {
     x <- ts_inputs()
     target <- ts_target()
     current <- ts_key(specs(), x$variants, target_key(target$mode, target$value), sort(as.integer(input$ts_years)),
-                      noise_of(input$ts_noise, input$ts_noise_n), isTRUE(input$ts_no_gains), cider_key(x$model, x$fractions))
+                      noise_of(input$ts_noise, input$ts_noise_n), isTRUE(input$ts_no_gains), cider_key(x$model, x$fractions),
+                      isTRUE(input$ts_support_cap))
     if (!identical(current, ts_key(r$specs, r$variants, target_key(r$mode, r$held), r$years, r$noise, r$no_gains,
-                                   cider_key(r$cider_model, r$fractions)))) {
+                                   cider_key(r$cider_model, r$fractions), isTRUE(r$support_cap)))) {
       return(helpText(class = "mb-0 text-warning-emphasis",
                       "Settings or options changed since the last run: press Run to update."))
     }
     helpText(class = "mb-0", sprintf("Up to date: %d setting(s), %s, %s, %d termination year(s); %s.",
                                      length(r$specs), paste(vapply(r$variants, `[[`, "", "label"), collapse = " | "),
                                      geo_target_text(r$mode, r$held), length(r$years),
-                                     paste0(noise_label(r$noise), if (r$no_gains) "; gains ignored in the world aggregate")))
+                                     paste0(noise_label(r$noise), if (r$no_gains) "; gains ignored in the world aggregate",
+                                            if (isTRUE(r$support_cap)) "; marginal effect capped at the sample support")))
   }
   output$ts_status <- renderUI(ts_status())
   # The alternative of the map, latitude chart and exceedances: the run with
@@ -3070,6 +3073,7 @@ server <- function(input, output, session) {
                  value = 0, {
       lapply(seq_len(nrow(jobs)), function(j) {
         s <- r$specs[[jobs$i[j]]]
+        if (isTRUE(r$support_cap)) s <- with_support_cap(s)
         v <- r$variants[[jobs$k[j]]]
         ssp <- economy_of(v$forcing, v$economy)
         path <- jobs$path[j]
@@ -3080,7 +3084,7 @@ server <- function(input, output, session) {
                      target_key(r$mode, r$held), v$tau, path,
                      noise_key(r$noise), if (r$no_gains) "no gains", if (!is.null(region)) paste(region, collapse = "+"),
                      if (!is.null(sai)) paste("CIDER", cider_key(sai$model, sai$fractions)),
-                     sep = " | ")
+                     if (isTRUE(r$support_cap)) "support cap", sep = " | ")
         # (Also when a saved projection lacks the T-only and P-only series.)
         if (is.null(projection_cache[[key]]) || is.null(projection_cache[[key]]$global_by)) {
           projection_cache[[key]] <- project_with(s, v$forcing, ssp, r$noise, gmt = paths[[jobs$k[j]]][[path]],
@@ -3741,7 +3745,11 @@ server <- function(input, output, session) {
         "climate scenarios, with the same options of natural variability (the same noise paths for",
         "every warming path). The map and the last column compare termination with sustained",
         "geoengineering in 2100 (negative: termination costs more); without termination, the map",
-        "compares sustained geoengineering with none.")),
+        "compares sustained geoengineering with none. With the marginal effect capped at the sample",
+        "support, beyond the setting's 1st and 99th percentiles of the deviations in the data each",
+        "squared arm goes on along its tangent at the edge (its climate interactions likewise): the",
+        "response goes on linearly with its slope there; inside the support, and with linear arms,",
+        "nothing changes.")),
       tags$li(paste(
         "Exceedances of natural variability (climate only, no damage model): the deviation of global",
         "warming from the reference climate (the trailing mean of the years before, or the horizon",
