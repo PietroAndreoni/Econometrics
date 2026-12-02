@@ -33,6 +33,8 @@ source(file.path(APP_DIR, "R", "exposure.R"), local = environment())
 source(file.path(APP_DIR, "R", "guide.R"), local = environment())
 # The "By characteristic" page.
 source(file.path(APP_DIR, "R", "moderation.R"), local = environment())
+# The cross-validation of the settings' models (Coefficients page).
+source(file.path(APP_DIR, "R", "cv.R"), local = environment())
 EXPOSURE_P_EDGES <- if (exposure_available("RR")) exposure_hist("pre")$lo else c(0, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20)
 EXPOSURE_P_PCT <- local({
   p <- if (exposure_available("RR")) exposure_hist("pre")$pct$wet$probs else c(0.9, 0.95, 0.99, 0.999)
@@ -52,6 +54,11 @@ if (!file.exists(SCENARIOS_FILE)) {
   stop("No ", SCENARIOS_FILE, ": run Rscript apps/response_explorer/build_scenarios.R from the project root.")
 }
 SCEN <- readRDS(SCENARIOS_FILE)
+# Regional patterns of geoengineering by injection latitude (CIDER,
+# build_cider.R); without the file the geoengineering page has only the uniform
+# pattern.
+CIDER_FILE <- sub("panels[.]rds$", "cider.rds", PANELS_FILE)
+CIDER <- if (file.exists(CIDER_FILE)) readRDS(CIDER_FILE)
 # Historical growth of world GDP in PWT 11.0, for the growth charts of the
 # scenarios and termination shocks: in each year the growth of the sum of
 # rgdpna (constant national prices, millions of 2021 US$) over the countries
@@ -123,9 +130,18 @@ COUNTRY_CHOICES <- local({
   stats::setNames(iso[o], paste0(name[o], " (", iso[o], ")"))
 })
 COUNTRY_NAMES <- stats::setNames(sub(" \\([A-Z]{3}\\)$", "", names(COUNTRY_CHOICES)), COUNTRY_CHOICES)
-# The name of region `region` (iso3; NULL: the world) on the charts.
+# Country groups for the regional aggregates (build_country_groups.R): name ->
+# the members offered (with SSP GDP); none without the file.
+COUNTRY_GROUPS_FILE <- sub("panels[.]rds$", "country_groups.rds", PANELS_FILE)
+COUNTRY_GROUPS <- if (file.exists(COUNTRY_GROUPS_FILE)) {
+  Filter(length, lapply(readRDS(COUNTRY_GROUPS_FILE)$groups, function(x) sort(intersect(x, COUNTRY_CHOICES))))
+} else list()
+# The name of region `region` (iso3; NULL: the world) on the charts: a group's
+# when it is exactly one.
 region_name <- function(region) {
   if (is.null(region)) return("world")
+  group <- names(Filter(function(x) identical(x, sort(region)), COUNTRY_GROUPS))
+  if (length(group)) return(sub(" \\(.*\\)$", "", group[[1]]))
   if (length(region) <= 3) return(paste(COUNTRY_NAMES[region], collapse = " + "))
   sprintf("%d selected countries'", length(region))
 }
@@ -133,9 +149,17 @@ region_name <- function(region) {
 COMMON_Y_LABEL <- "Global chart: common y axis across the panels"
 y_scales <- function(common) if (isTRUE(common)) "fixed" else "free_y"
 REGION_LABEL <- "Global chart: countries (empty: the world; several: their aggregate GDP)"
+# (With the country groups: a group fills the countries, which stay editable.)
 region_input <- function(id) {
-  selectizeInput(id, REGION_LABEL, COUNTRY_CHOICES, multiple = TRUE,
-                 options = list(placeholder = "World", plugins = list("remove_button")))
+  countries <- selectizeInput(id, REGION_LABEL, COUNTRY_CHOICES, multiple = TRUE,
+                              options = list(placeholder = "World", plugins = list("remove_button")))
+  if (!length(COUNTRY_GROUPS)) return(countries)
+  layout_columns(
+    col_widths = c(3, 9),
+    selectInput(paste0(id, "_group"), "Global chart: country group",
+                c("Choose a group..." = "", stats::setNames(names(COUNTRY_GROUPS), names(COUNTRY_GROUPS)))),
+    countries
+  )
 }
 # The maps draw the sf borders of SCEN$world.
 loadNamespace("sf")
@@ -170,10 +194,57 @@ warming_rate <- function(years, g) {
 # The option of the world aggregate without gains (R/projection.R no_gains).
 NO_GAINS_LABEL <- paste("Ignore gains in the world aggregate: a country whose GDP gains counts at its",
                         "baseline GDP (zero effect; the maps and country results unchanged)")
-# What the termination page can compare side by side (each alternative takes
+# The termination projections with the marginal effect capped at the support
+# (R/response.R arm_value()): each setting's model with the support edges of
+# its deviations (the setting's support, 1st and 99th percentiles in the data).
+SUPPORT_CAP_LABEL <- paste("Cap the marginal effect at the sample support: beyond the 1st and 99th percentiles of",
+                           "the deviations in the data the response goes on linearly, with its slope at the edge",
+                           "(quadratic arms; linear arms unchanged)")
+with_support_cap <- function(s) {
+  edges <- lapply(c(TM = "TM", RR = "RR"), function(v) {
+    q <- s$support[s$support$variable == v, , drop = FALSE]
+    if (nrow(q)) c(q$q01[[1]], q$q99[[1]])
+  })
+  s$model$support_edge <- Filter(Negate(is.null), edges)
+  s
+}
+# What the geoengineering page can compare side by side (each alternative takes
 # the place of that option, the others as set).
 TS_COMPARE_CHOICES <- c("Nothing" = "none", "Background forcings" = "forcing",
-                        "Economic developments" = "economy", "Catch-up times" = "tau")
+                        "Economic developments" = "economy", "Catch-up times" = "tau",
+                        if (!is.null(CIDER)) c("Geoengineering patterns" = "sai"))
+# The regional pattern of geoengineering: uniform (each country's CMIP6
+# pattern of global warming, perfect geoengineering) or CIDER's by injection
+# latitude, with the injection fractions as set ("mix") or all at one latitude.
+CIDER_LATS <- c("60N", "30N", "15N", "0N", "15S", "30S", "60S")
+CIDER_FRACTION_DEFAULTS <- c(`60N` = 0, `30N` = 0.25, `15N` = 0.25, `0N` = 0, `15S` = 0.25, `30S` = 0.25, `60S` = 0)
+# The injection rate of CIDER's single-latitude training runs (Tg SO2/yr).
+CIDER_TRAINING_TG <- 12
+TS_SAI_CHOICES <- c("Uniform (CMIP6 pattern)" = "uniform", "CIDER, fractions as set" = "mix",
+                    stats::setNames(CIDER_LATS, paste("CIDER,", CIDER_LATS, "only")))
+# The injection fractions of pattern `sai` ("mix": `fractions`, as set; a
+# latitude: all there).
+sai_fractions <- function(sai, fractions) {
+  if (sai == "mix") return(fractions)
+  stats::setNames(as.numeric(CIDER_LATS == sai), CIDER_LATS)
+}
+sai_label <- function(sai, model, fractions) {
+  if (sai == "uniform") return("uniform pattern")
+  f <- sai_fractions(sai, fractions)
+  f <- f / sum(f)
+  where <- if (sai == "mix") {
+    paste(sprintf("%s %.0f%%", names(f)[f > 0], 100 * f[f > 0]), collapse = " / ")
+  } else paste(sai, "only")
+  sprintf("CIDER %s, %s", cider_model_short(model), where)
+}
+# The emulated model of CIDER: "mean" (the default: the mean of the models'
+# patterns, cider_mix()) or one of them, for robustness.
+cider_model_label <- function(model) {
+  if (model == "mean") paste("mean of", paste(CIDER$models, collapse = " and ")) else CIDER$models[[model]]
+}
+cider_model_short <- function(model) {
+  if (model == "mean") paste0(length(CIDER$models), "-model mean") else sub("-.*$", "", CIDER$models[[model]])
+}
 # The number of noise paths with natural variability (about 5 s a setting and
 # forcing per 200 paths).
 NOISE_PATH_CHOICES <- c("100", "200", "500", "1000")
@@ -292,6 +363,8 @@ term_label <- function(term) {
     parts <- strsplit(term, ":", fixed = TRUE)[[1]]
     paste0("Control: ", QUAD_SHORT[[parts[[2]]]], " ", if (grepl("TM", parts[[3]])) "T" else "P",
            if (endsWith(parts[[3]], "_sq")) " (squared)")
+  } else if (startsWith(term, "level:sdlev_")) {
+    paste0("Level: 1 / trailing SD of ", if (endsWith(term, "TM")) "T" else "P", " (control)")
   } else if (startsWith(term, "level:idol_")) {
     paste0("Level: (Ybar / Y)^(1 - xi_", if (endsWith(term, "TM")) "T" else "P", ")")
   } else if (startsWith(term, "level:")) {
@@ -320,7 +393,7 @@ term_label <- function(term) {
 # The specification of a model in LaTeX (MathJax): the equation, and the
 # definitions of its terms (HTML with inline maths).
 spec_symbols <- function(m) {
-  trailing <- identical(m$moderators, "trailing")
+  trailing <- isTRUE(m$moderators %in% c("trailing", "spells"))
   clim_t <- trailing && trailing_window(m$window)
   list(
     clim = function(v) paste0("c_{", v, if (clim_t) ",it" else ",i", "}"),
@@ -371,7 +444,7 @@ spec_equation <- function(m) {
   forms <- model_income_forms(m)
   ratio_of <- function(column) {
     power <- 1 - forms$xi[[column]]
-    base <- paste0("\\frac{\\bar Y}{Y_{", if (identical(m$moderators, "trailing")) "it" else "i", "}}")
+    base <- paste0("\\frac{\\bar Y}{Y_{", if (isTRUE(m$moderators %in% c("trailing", "spells"))) "it" else "i", "}}")
     if (power == 1) base else paste0("\\left(", base, "\\right)^{", format(power), "}")
   }
   # d: the block of the first differences (style "both": \Delta x, and the
@@ -899,12 +972,28 @@ common_ui <- function(ns) {
                                              "before, flagged in the second year)"), OUTLIER_CHOICES,
                    selected = DEFAULT_OUTLIERS)
     ),
-    radioButtons(ns("moderators"), "Characteristics in the interactions (estimation)",
+    radioButtons(ns("moderators"), "Characteristics in the interactions (estimation and projections)",
                  c("Fixed: sample means" = "fixed",
                    "Trailing: climate of the deviation's baseline, income of the 5 years before, with level terms" =
-                     "trailing"), selected = "trailing"),
+                     "trailing",
+                   "Trailing, but held through local warm, cold, wet or dry spells: the deviations and the climate against the trailing mean (and SD) of the spell's start" =
+                     "spells"), selected = "trailing"),
     conditionalPanel(
-      "input.moderators == 'trailing' && input.gdp == 'WB'", ns = ns,
+      "input.moderators == 'spells' && ['5-year', '10-year', '20-year', '30-year'].indexOf(input.baseline) > -1", ns = ns,
+      radioButtons(ns("spell_rule"), "Spells (as in the fixed-baseline robustness of the weather arms)",
+                   SPELL_RULES, selected = "sigma")
+    ),
+    conditionalPanel(
+      "input.moderators != 'fixed' && ['5-year', '10-year', '20-year', '30-year'].indexOf(input.baseline) > -1 && (input.units_T == 'SD' || input.units_P == 'SD')", ns = ns,
+      radioButtons(ns("dev_sd"), "SD of the trailing deviations (estimation and projections; fixed with fixed characteristics)",
+                   c("Trailing: the SD over the deviation's window (in the projections widened by the shift; 1/SD a control)" = "trailing",
+                     "Fixed: the country's SD (the median of its trailing SD)" = "fixed"), selected = "trailing")
+    ),
+    helpText(paste("The same in the estimation and in the GDP paths and scenarios. The level terms (of the trailing",
+                   "characteristics and, with the trailing SD, 1/SD) are controls: the GDP paths and projections use",
+                   "the deviation terms only. In the scenarios the trailing income and share follow the SSP.")),
+    conditionalPanel(
+      "input.moderators != 'fixed' && input.gdp == 'WB'", ns = ns,
       checkboxInput(ns("share_trailing"), "Trailing agricultural share too (5 years before)", value = FALSE),
       uiOutput(ns("share_warning"))
     ),
@@ -915,20 +1004,6 @@ common_ui <- function(ns) {
       numericInput(ns("low_threshold"), "Low-income threshold (GDP per capita)",
                    round(EXPLORER$low_income[["PWT"]]), min = 1, step = 50),
       uiOutput(ns("low_threshold_note"))
-    ),
-    conditionalPanel(
-      "['5-year', '10-year', '20-year', '30-year'].indexOf(input.baseline) > -1 && (input.units_T == 'SD' || input.units_P == 'SD')", ns = ns,
-      radioButtons(ns("sd_mode"), "SD of the trailing baseline in the GDP path",
-                   c("Fixed at the country's SD" = "fixed",
-                     "Moving (widened by the shift)" = "moving"), selected = "fixed")
-    ),
-    conditionalPanel(
-      "['5-year', '10-year', '20-year', '30-year'].indexOf(input.baseline) > -1 || input.moderators == 'trailing'", ns = ns,
-      radioButtons(ns("clim_mode"),
-                   "Long-run characteristics of the interactions (GDP paths and climate scenarios)",
-                   c("Fixed at the sample mean" = "fixed",
-                     "Follow the trailing baseline (climate; in the scenarios also income and share along the SSP)" =
-                       "baseline"), selected = "baseline")
     )
   )
 }
@@ -1133,12 +1208,6 @@ setting_server <- function(id, n, default_country, first = NULL) {
     observeEvent(input$exposure_mode_P, {
       if (input$exposure_mode_P != "none") updateRadioButtons(session, "units_P", selected = "absolute")
     }, ignoreInit = TRUE)
-    # The characteristics estimated as trailing means are those the country has
-    # as its climate changes: by default they follow the baseline in the paths.
-    observeEvent(input$moderators, {
-      updateRadioButtons(session, "clim_mode",
-                         selected = if (input$moderators == "trailing") "baseline" else "fixed")
-    }, ignoreInit = TRUE)
     # The sample of the trailing share against the trailing income alone.
     output$share_warning <- renderUI({
       req(input$gdp == "WB")
@@ -1175,7 +1244,7 @@ setting_server <- function(id, n, default_country, first = NULL) {
                                   exp_wet_type = input$exp_wet_type, exp_wet_pct = input$exp_wet_pct,
                                   exp_wet_abs = input$exp_wet_abs, exp_wet_measure = input$exp_wet_measure,
                                   exp_dry_value = input$exp_dry_value, exp_dry_measure = input$exp_dry_measure,
-                                  sd_mode = input$sd_mode, clim_mode = input$clim_mode,
+                                  spell_rule = input$spell_rule, dev_sd = input$dev_sd,
                                   cap_T = input$cap_T, cap_P = input$cap_P, shape_T = input$shape_T, shape_P = input$shape_P,
                                   controls = input$controls,
                                   drop_outliers = input$drop_outliers, outlier_tail = input$outlier_tail))
@@ -1245,12 +1314,20 @@ setting_server <- function(id, n, default_country, first = NULL) {
                    RR = if (!is.null(exposure_P)) "absolute" else input$units_P %||% "SD")
       absolute <- units_v == "absolute"
       moderators <- input$moderators %||% "fixed"
-      share_trailing <- moderators == "trailing" && input$gdp == "WB" && isTRUE(input$share_trailing)
-      # Absolute deviations have no SD (the paths keep it fixed for them).
-      sd_mode <- if (trailing && !all(absolute)) input$sd_mode %||% "fixed" else "fixed"
-      # With the horizon baseline the climate stays at the horizon mean, but
-      # trailing income and share can still follow the SSP.
-      clim_mode <- if (trailing || moderators == "trailing") input$clim_mode %||% "fixed" else "fixed"
+      share_trailing <- moderators != "fixed" && input$gdp == "WB" && isTRUE(input$share_trailing)
+      # The characteristics set the rest, in the estimation and the paths alike
+      # (spells only with a trailing baseline: a trailing mean to hold; without
+      # it, as trailing):
+      #   SD of the deviations in the paths: fixed with fixed characteristics,
+      #   otherwise widened by the shift (absolute deviations: none to move);
+      #   long-run characteristics in the paths and scenarios: fixed, following
+      #   the baseline, or held through the spells ("spells_<rule>").
+      if (moderators == "spells" && !trailing) moderators <- "trailing"
+      spell_rule <- if (moderators == "spells") input$spell_rule %||% "sigma"
+      # (Fixed characteristics: the SD fixed too; the choice only with trailing ones.)
+      dev_sd <- if (identical(input$dev_sd, "fixed") || moderators == "fixed") "fixed" else "trailing"
+      sd_mode <- if (trailing && !all(absolute) && dev_sd == "trailing") "moving" else "fixed"
+      clim_mode <- switch(moderators, fixed = "fixed", trailing = "baseline", spells = paste0("spells_", spell_rule))
       # Per variable: the cap (only with an income, share or capital
       # interaction) and the shape (splines only with an interaction).
       capped <- function(v, ticked) isTRUE(ticked) && any(c("inc", "agr", "kap", "low") %in% inter[[v]])
@@ -1281,29 +1358,30 @@ setting_server <- function(id, n, default_country, first = NULL) {
                      if (any(quad != "none")) paste0(" · quadratic control: ", paste(QUAD_SHORT[quad[quad != "none"]],
                                                     c("T", "P")[quad != "none"], collapse = ", ")),
                      if (moderators == "trailing") " · trailing characteristics",
+                     if (moderators == "spells") paste0(" · trailing characteristics held through ", SPELL_RULE_SHORT[[spell_rule]]),
+                     if (trailing && !all(absolute) && dev_sd == "fixed" && moderators != "fixed") " · fixed SD",
                      if (share_trailing) " (with share)",
                      if (weight == "area") " · area weights",
                      which_vars(absolute, "absolute units"),
                      which_vars(shape == "splines", "splines"),
                      which_vars(cap, "capped"),
-                     if (sd_mode == "moving") " · moving SD",
-                     if (clim_mode == "baseline") " · characteristics follow baseline",
                      if (!is.null(sample_label(controls, outliers))) paste0(" · ", sample_label(controls, outliers)))
       # The user's name of the setting (empty: none; the charts of the
       # countries then say "Setting n").
       user_label <- trimws(input$label %||% "")
-      list(n = n, label = if (nzchar(user_label)) user_label else auto, user_label = user_label, uses_kap = uses_kap,
-           model = explorer_model(list(gdp = input$gdp, climate = input$climate, weight = weight,
+      options <- list(gdp = input$gdp, climate = input$climate, weight = weight,
                                        units = units_v,
                                        baseline = input$baseline, exposure = exposure,
                                        style = input$style %||% "simple",
                                        form = form, symmetric = symmetric, lags = lags, inter = inter, shape = shape, fe = fe,
                                        effects = effects, convergence = convergence,
                                        convergence_iv = convergence_iv, quad = quad,
-                                       moderators = moderators, share_trailing = share_trailing,
+                                       moderators = moderators, spell_rule = spell_rule, share_trailing = share_trailing,
+                                       dev_sd = dev_sd,
                                        outcome = outcome, income_form = income$income_form, xi = income$xi,
-                                       controls = controls, outliers = outliers, low_threshold = low_threshold),
-                                  EXPLORER),
+                                       controls = controls, outliers = outliers, low_threshold = low_threshold)
+      list(n = n, label = if (nzchar(user_label)) user_label else auto, user_label = user_label, uses_kap = uses_kap,
+           model = explorer_model(options, EXPLORER), options = options,
            sd_mode = sd_mode, clim_mode = clim_mode, cap = cap,
            # The support of the deviations the model uses, each variable's from
            # its own units and demeaning (symmetric or without unit effects:
@@ -1522,7 +1600,21 @@ ui <- page_navbar(
     card(card_header("Each setting's model: specification, coefficients, fit and joint tests"),
          withMathJax(uiOutput("spec_math")),
          tableOutput("coef_table"),
-         uiOutput("coef_notes"))
+         uiOutput("coef_notes")),
+    card(card_header("Out-of-sample performance: cross-validation of the settings' models (Newell et al. 2021)"),
+         layout_columns(
+           col_widths = c(2, 2, 2, 2, 2, 2),
+           numericInput("cv_train", "Training window (years)", CV_DEFAULTS$train, min = 10, max = 40, step = 1),
+           numericInput("cv_test", "Test window (years)", CV_DEFAULTS$test, min = 1, max = 10, step = 1),
+           numericInput("cv_windows", "Forecast / backcast windows", CV_DEFAULTS$windows, min = 1, max = 10, step = 1),
+           numericInput("cv_k", "K-fold: K", CV_DEFAULTS$k, min = 2, max = 20, step = 1),
+           selectInput("cv_alpha", "Confidence set level", c("95%" = 0.05, "90%" = 0.10), selected = CV_DEFAULTS$alpha),
+           numericInput("cv_boot", "Bootstrap draws", CV_DEFAULTS$boot, min = 200, max = 5000, step = 100)),
+         actionButton("cv_run", "Run the cross-validation", class = "btn-primary", width = "fit-content"),
+         uiOutput("cv_status"),
+         tableOutput("cv_table"),
+         plotOutput("cv_plot", height = "340px"),
+         uiOutput("cv_notes"))
   ),
   nav_panel(
     "Climate scenarios",
@@ -1587,17 +1679,24 @@ ui <- page_navbar(
     )
   ),
   nav_panel(
-    "Termination",
+    "Geoengineering",
     card(
-      card_header("Termination shocks: perfect geoengineering, 2025-2100"),
+      card_header("Geoengineering and termination shocks, 2025-2100"),
       layout_columns(
         col_widths = c(3, 3, 6),
         selectInput("ts_forcing", "Background forcing (the warming without geoengineering)",
                     SCENARIO_CHOICES, selected = "ssp245"),
-        radioButtons("ts_held", "Geoengineering holds global warming at",
-                     c("1.5 C" = "1.5", "1.0 C" = "1.0"), selected = "1.5", inline = TRUE),
-        checkboxGroupInput("ts_years", "Termination years", as.character(seq(2040, 2090, by = 10)),
-                           selected = c("2040", "2060", "2080"), inline = TRUE)
+        tagList(
+          radioButtons("ts_mode", "Geoengineering limits", c("Global warming (C above 1850-1900)" = "level",
+                                                              "Rate of warming (C per decade)" = "rate"),
+                       selected = "level", inline = TRUE),
+          conditionalPanel("input.ts_mode != 'rate'",
+            numericInput("ts_held", "Held at (C; 0: preindustrial)", 1.5, min = 0, step = 0.1)),
+          conditionalPanel("input.ts_mode == 'rate'",
+            numericInput("ts_rate", "At most (C per decade; 0: warming stops)", 0.1, min = 0, step = 0.05))
+        ),
+        checkboxGroupInput("ts_years", "Termination years (none: only sustained geoengineering)",
+                           as.character(seq(2040, 2090, by = 10)), selected = c("2040", "2060", "2080"), inline = TRUE)
       ),
       layout_columns(
         col_widths = c(3, 9),
@@ -1605,10 +1704,40 @@ ui <- page_navbar(
         radioButtons("ts_econ", "Economic development (Follow SSP-RCP: the forcing's own SSP)",
                      ECONOMY_CHOICES, selected = "follow", inline = TRUE)
       ),
+      if (!is.null(CIDER)) tagList(
+        layout_columns(
+          col_widths = c(6, 3),
+          radioButtons("ts_sai", "Regional pattern of geoengineering",
+                       c("Uniform: each country's CMIP6 pattern of global warming (perfect geoengineering)" = "uniform",
+                         "CIDER: stratospheric aerosol injection at the latitudes below" = "cider"),
+                       selected = "uniform"),
+          conditionalPanel(
+            "input.ts_sai == 'cider' || input.ts_compare == 'sai'",
+            selectInput("ts_cider_model", "CIDER emulated model (one only: robustness)",
+                        c(stats::setNames("mean", paste("Mean of", paste(CIDER$models, collapse = " and "))),
+                          stats::setNames(names(CIDER$models), unname(CIDER$models))),
+                        selected = "mean"))
+        ),
+        conditionalPanel(
+          "input.ts_sai == 'cider' || input.ts_compare == 'sai'",
+          div(class = "d-flex flex-wrap gap-2 align-items-end",
+              tags$span(class = "small me-2", "Injection fractions by latitude (non-negative, scaled to sum to one):"),
+              lapply(CIDER_LATS, function(l) {
+                div(style = "width: 6.5em;",
+                    numericInput(paste0("ts_f_", l), l, CIDER_FRACTION_DEFAULTS[[l]], min = 0, step = 0.05))
+              })),
+          uiOutput("ts_sai_info")
+        )
+      ),
       layout_columns(
         col_widths = c(3, 9),
         radioButtons("ts_compare", "Compare side by side", TS_COMPARE_CHOICES, selected = "none"),
         tagList(
+          conditionalPanel(
+            "input.ts_compare == 'sai'",
+            checkboxGroupInput("ts_cmp_sai", "Geoengineering patterns (in place of the one above; CIDER with the model and fractions above)",
+                               TS_SAI_CHOICES, selected = c("uniform", "mix"), inline = TRUE)
+          ),
           conditionalPanel(
             "input.ts_compare == 'forcing'",
             checkboxGroupInput("ts_cmp_forcings", "Background forcings (in place of the one above)", SCENARIO_CHOICES,
@@ -1635,13 +1764,16 @@ ui <- page_navbar(
         selectInput("ts_noise", "Natural variability (each country's detrended historical T and P)",
                     VARIABILITY_CHOICES, selected = "none"),
         selectInput("ts_noise_n", "Noise paths", NOISE_PATH_CHOICES, selected = "200"),
-        checkboxInput("ts_no_gains", NO_GAINS_LABEL, value = FALSE)
+        tagList(checkboxInput("ts_no_gains", NO_GAINS_LABEL, value = FALSE),
+                checkboxInput("ts_support_cap", SUPPORT_CAP_LABEL, value = FALSE))
       ),
       div(class = "d-flex align-items-center gap-3 mb-2",
-          actionButton("run_termination", "Run the termination scenarios", class = "btn-primary"),
+          actionButton("run_termination", "Run the geoengineering scenarios", class = "btn-primary"),
           uiOutput("ts_status")),
       radioButtons("ts_gmt_measure", "Warming chart", WARMING_CHOICES, selected = "level", inline = TRUE),
       radioButtons("ts_measure", "Global chart", MEASURE_CHOICES, selected = "loss", inline = TRUE),
+      radioButtons("ts_component", "Impact of (global chart, table and map)",
+                   c("T and P" = "loss", "T only" = "loss_T", "P only" = "loss_P"), selected = "loss", inline = TRUE),
       region_input("ts_region"),
       checkboxInput("ts_common_y", COMMON_Y_LABEL, value = FALSE),
       conditionalPanel("input.ts_measure == 'growth'",
@@ -1657,13 +1789,23 @@ ui <- page_navbar(
       ),
       uiOutput("ts_charts"),
       uiOutput("readout_ts"),
+      radioButtons("ts_clim_unit", "Regional climate chart (the countries of the global chart, population-weighted)",
+                   c("Change from the horizon climate (C, mm a year)" = "level",
+                     "SD of natural variability from the exceedances' reference climate" = "sd"),
+                   selected = "level", inline = TRUE),
+      plotOutput("ts_clim_plot", height = 520),
       layout_columns(
         col_widths = c(4, 4, 4),
-        selectInput("ts_map_setting", "Map and exceedances: setting (its panel's climate data)", choices = NULL),
+        selectInput("ts_map_setting", "Map, exceedances and climate chart: setting (its panel's climate data)", choices = NULL),
         selectInput("ts_map_year", "Map: termination year", choices = NULL),
         selectInput("ts_variant", "Map, latitude chart and exceedances: alternative", choices = NULL)
       ),
       plotOutput("ts_map", height = 380),
+      if (!is.null(CIDER)) tagList(
+        radioButtons("ts_sai_var", "Map of the regional pattern: climate left by geoengineering that offsets 1 C of global warming",
+                     c("Temperature (C)" = "T", "Precipitation (%)" = "P"), selected = "T", inline = TRUE),
+        plotOutput("ts_sai_map", height = 380)
+      ),
       selectInput("ts_lat_paths", "Latitude chart: warming paths", choices = NULL, multiple = TRUE,
                   width = "100%"),
       plotOutput("ts_lat_plot", height = 420),
@@ -1750,7 +1892,8 @@ server <- function(input, output, session) {
     # (The models of the shown settings: those a shown country uses.)
     for (s in settings[isolate(used_settings())]) {
       m <- tryCatch(isolate(s$spec())$model, error = function(e) NULL)
-      if (!is.null(m$key)) models[[m$key]] <- m
+      # (Without the design of the cross-validation: refitted when needed.)
+      if (!is.null(m$key)) models[[m$key]] <- utils::modifyList(m, list(cv_design = NULL))
     }
     x <- list(name = gsub("[^A-Za-z0-9 _.-]", "_", name), saved = Sys.time(), inputs = values,
               settings = lapply(settings, function(s) list(inputs = isolate(s$model_inputs()), label = isolate(s$label()))),
@@ -2226,6 +2369,154 @@ server <- function(input, output, session) {
   )
   output$coef_notes <- renderUI(coef_notes())
 
+  # Cross-validation of the shown settings' models (R/cv.R), on the button; the
+  # results are kept by the models and options. A model without its design (from
+  # an app snapshot) is refitted.
+  cv_cache <- new.env()
+  cv_options <- reactive(list(train = as.integer(input$cv_train), test = as.integer(input$cv_test),
+                              windows = as.integer(input$cv_windows), k = as.integer(input$cv_k),
+                              alpha = as.numeric(input$cv_alpha), boot = as.integer(input$cv_boot)))
+  cv_key_of <- function(sp, opt) paste(c(vapply(sp, function(s) s$model$key, ""), unlist(opt)), collapse = " || ")
+  cv_result <- eventReactive(input$cv_run, {
+    sp <- specs()
+    opt <- cv_options()
+    validate(need(all(vapply(opt, function(x) length(x) == 1 && is.finite(x), TRUE)), "Fill in every option."))
+    key <- cv_key_of(sp, opt)
+    if (is.null(cv_cache[[key]])) {
+      models <- lapply(sp, function(s) {
+        m <- s$model
+        if (is.null(m$cv_design)) {
+          rm(list = m$key, envir = model_cache)
+          m <- explorer_model(s$options, EXPLORER)
+        }
+        m
+      })
+      cv_cache[[key]] <- withProgress(message = "Cross-validating the settings' models...", value = 0.5,
+                                      list(groups = cv_run(models, opt), specs = sp, key = key, opt = opt))
+    }
+    cv_cache[[key]]
+  })
+  output$cv_status <- renderUI({
+    if (!input$cv_run) return(helpText("Refits each shown setting's model about 30 times (a few seconds per setting)."))
+    r <- cv_result()
+    if (!identical(r$key, cv_key_of(specs(), cv_options()))) {
+      helpText(tags$b("The settings or options changed since the run: run it again to update."))
+    }
+  })
+  cv_table <- function(r) {
+    sp <- r$specs
+    pct <- function(x) sprintf("%.2f%%", 100 * x)
+    cells <- vector("list", length(sp))
+    for (g in r$groups) {
+      for (j in seq_along(g$models)) {
+        i <- g$models[[j]]
+        s <- sp[[i]]
+        first <- sp[[g$models[[1]]]]
+        out <- c(Setting = htmltools::htmlEscape(s$label),
+                 `Compared on` = sprintf("%s, %s: %s country-years shared, %d countries%s",
+                                         s$model$gdp, if (level_outcome(s$model)) OUTCOME_SHORT[["lgdp"]] else paste("growth of", OUTCOME_SHORT[[s$model$outcome %||% "log"]]),
+                                         format(g$rows, big.mark = ","), g$countries,
+                                         if (length(g$models) == 1) " (no other setting on this GDP source and outcome)" else ""))
+        if ((s$model$convergence %||% "none") != "none") {
+          out["Note"] <- "Convergence control: predicts with the observed GDP of the year before (one year ahead)."
+        }
+        for (sc in names(CV_SCHEMES)) {
+          x <- g$schemes[[sc]]
+          pm <- x$per_model[[j]]
+          lab <- CV_SCHEMES[[sc]]
+          yes_no <- function(p) {
+            if (!is.finite(p)) return("")
+            sprintf("%s (p = %.2f)", if (p >= r$opt$alpha) "<b>in</b>" else "out", p)
+          }
+          against <- if (j == 1) "" else {
+            a <- x$against_first[[j]]
+            if (is.na(a$p)) a$verdict else sprintf("%s (p = %.2f)", a$verdict, a$p)
+          }
+          out[paste0(lab, ": test rows")] <- sprintf("%s (%d countries)", format(x$n, big.mark = ","), x$countries)
+          out[paste0(lab, ": RMSE")] <- sprintf("%.4f<br><span style='color:%s'>(%.4f)</span>", pm$rmse, INK_MUTED, pm$rmse_se)
+          out[paste0(lab, ": RMSE without the weather terms")] <- sprintf("%.4f", pm$rmse0)
+          out[paste0(lab, ": gain from the weather terms")] <-
+            sprintf("%s <span style='color:%s'>(%s)</span><br>%s (p = %.2f)", pct(pm$gain), INK_MUTED, pct(pm$gain_se),
+                    pm$gain_verdict, pm$gain_p)
+          out[paste0(lab, ": against the first setting compared")] <- against
+          out[paste0(lab, ": in the confidence set")] <- yes_no(x$mcs[[j]])
+          out[paste0(lab, ": its no-weather model in the set")] <- yes_no(x$bench_mcs[[j]])
+        }
+        cells[[i]] <- out
+      }
+    }
+    rows <- unique(unlist(lapply(cells, names)))
+    rows <- c(intersect(c("Setting", "Compared on", "Note"), rows), setdiff(rows, c("Setting", "Compared on", "Note")))
+    columns <- lapply(cells, function(x) {
+      v <- unname(x[rows])
+      v[is.na(v)] <- ""
+      v
+    })
+    names(columns) <- vapply(sp, function(s) sprintf("<span style='color:%s'>●</span> Setting %d", SETTING_COLOURS[s$n], s$n), "")
+    data.frame(Measure = rows, columns, check.names = FALSE)
+  }
+  output$cv_table <- renderTable(cv_table(cv_result()), striped = TRUE, spacing = "s", align = "l", sanitize.text.function = function(x) x)
+  output$cv_plot <- renderPlot({
+    r <- cv_result()
+    sp <- r$specs
+    d <- do.call(rbind, lapply(r$groups, function(g) do.call(rbind, lapply(names(CV_SCHEMES), function(sc) {
+      do.call(rbind, lapply(seq_along(g$models), function(j) {
+        pm <- g$schemes[[sc]]$per_model[[j]]
+        s <- sp[[g$models[[j]]]]
+        data.frame(setting = s$label, scheme = CV_SCHEMES[[sc]],
+                   metric = c("RMSE (log points)", "Gain from the weather terms (%)"),
+                   estimate = c(pm$rmse, 100 * pm$gain), se = c(pm$rmse_se, 100 * pm$gain_se))
+      }))
+    }))))
+    labels <- vapply(sp, `[[`, "", "label")
+    d$setting <- factor(d$setting, levels = labels)
+    d$scheme <- factor(d$scheme, levels = CV_SCHEMES)
+    d$metric <- factor(d$metric, levels = unique(d$metric))
+    zero <- data.frame(metric = factor(levels(d$metric)[2], levels = levels(d$metric)), y = 0)
+    dodge <- position_dodge(width = 0.6)
+    ggplot(d, aes(scheme, estimate, colour = setting)) +
+      geom_hline(data = zero, aes(yintercept = y), colour = INK_MUTED, linewidth = 0.4) +
+      geom_errorbar(aes(ymin = estimate - 1.96 * se, ymax = estimate + 1.96 * se), width = 0, linewidth = 0.8,
+                    position = dodge) +
+      geom_point(size = 2.6, position = dodge) +
+      facet_wrap(~metric, scales = "free_y") +
+      scale_colour_manual(values = stats::setNames(SETTING_COLOURS[vapply(sp, `[[`, 0, "n")], labels), name = NULL,
+                          labels = wrap_label) +
+      labs(x = NULL, y = NULL, subtitle = "Bars: 95% CI, SEs clustered by country.") +
+      theme_explorer() +
+      theme(strip.text = element_text(colour = INK_MUTED, size = 11, hjust = 0))
+  }, bg = SURFACE)
+  output$cv_notes <- renderUI(tags$ul(
+    class = "small",
+    tags$li(paste(
+      "Schemes (Newell, Prest and Sexton 2021): forecast trains on a window of years and tests on the years",
+      "right after it, the windows rolling back from the last year; backcast tests on the years before",
+      "each training window, rolling forward from the first year; K-fold tests on K random folds of",
+      "country-years. Countries with fewer than", CV_MIN_YEARS, "training years are left out of that split.")),
+    tags$li(paste(
+      "Fixed effects: a test year has no year effect of its own in the forecast and backcast, so there",
+      "the outcome and every term are first demeaned by the model's effects on all its rows (unit trends",
+      "kept as unit-specific regressors, estimated on the training window and extrapolated), and the",
+      "error is that of the demeaned outcome; only settings with the same effects are compared there.",
+      "K-fold refits the model with its effects and predicts with them. A control never seen in a",
+      "training window (the Soviet and Yugoslav collapse-year dummies) is left out there, and so are",
+      "the test rows of its event.")),
+    tags$li(paste(
+      "Settings on the same GDP source and outcome are compared on the country-years they all have",
+      "(refitted there), and on the test rows they all predict. RMSE: of the outcome, SE in brackets.",
+      "Gain from the weather terms: 1 - MSE / MSE of the same model without its deviation terms",
+      "(effects, controls and level terms kept), SE in brackets; the test of equal MSE is clustered by",
+      "country (5%): better, worse or indifferent. Against the first setting compared: the same test.")),
+    tags$li(paste(
+      "Confidence set: the Model Confidence Set (Hansen, Lunde and Nason 2011; T_max rule) over the",
+      "settings and their no-weather models, bootstrapping countries; in it when its MCS p-value is at",
+      "least the level's alpha. In the forecast and backcast, one set for each kind of effects.")),
+    tags$li(paste(
+      "Characteristics fixed over the horizon (long-run climate and income) and the horizon baseline are",
+      "computed on all the years, test years included, as the paper's demeaning; trailing ones use only",
+      "the years before. A convergence control predicts with the observed GDP of the year before."))
+  ))
+
   # Warnings for each setting: characteristics outside the countries of its
   # sample, and a shift beyond the deviations in the data.
   warnings_ui <- function() {
@@ -2355,6 +2646,14 @@ server <- function(input, output, session) {
     x <- input[[id]]
     if (length(x)) sort(unique(x)) else NULL
   }
+  # A country group chosen fills the countries of its chart (then editable).
+  for (id in c("scen_region", "ts_region")) local({
+    id <- id
+    observeEvent(input[[paste0(id, "_group")]], {
+      g <- input[[paste0(id, "_group")]]
+      if (nzchar(g %||% "")) updateSelectizeInput(session, id, selected = COUNTRY_GROUPS[[g]])
+    }, ignoreInit = TRUE)
+  })
   # The history layers and note of a growth chart of `region`.
   region_history <- function(region) if (is.null(region)) PWT_WORLD else pwt_growth(region)
   # "; aggregate of 3 of the 4 selected countries (98% of their GDP)" when a
@@ -2385,11 +2684,17 @@ server <- function(input, output, session) {
     else sprintf("%s, %d noise paths", tolower(names(VARIABILITY_CHOICES)[VARIABILITY_CHOICES == noise$type]), noise$n)
   }
   # A setting's projection with the natural variability of its panel.
-  project_with <- function(s, scenario, ssp, noise, gmt = NULL, no_gains = FALSE, region = NULL) {
+  # (`sai`: list(model, fractions), geoengineering with CIDER's pattern under
+  # the setting's climate weights; NULL: uniform.)
+  project_with <- function(s, scenario, ssp, noise, gmt = NULL, no_gains = FALSE, region = NULL, sai = NULL) {
     m <- s$model
     variability <- EXPLORER$variability[[paste(m$gdp, m$climate, m$weight %||% "population", sep = " | ")]]
+    sai_arg <- if (!is.null(sai)) {
+      list(pattern = cider_mix(CIDER, sai$model, sai$fractions, m$weight %||% "population")$pattern,
+           background = ts_background(scenario))
+    }
     out <- tryCatch(project_setting(s, SCEN, scenario, ssp, gmt = gmt, variability = variability, noise = noise$type,
-                                    n_paths = noise$n, no_gains = no_gains, region = region),
+                                    n_paths = noise$n, no_gains = no_gains, region = region, sai = sai_arg),
                     error = function(e) if (is.null(region)) stop(e) else NULL)
     validate(need(!is.null(out), paste0("None of the selected countries can be projected with setting ", s$label, ".")))
     out
@@ -2759,11 +3064,11 @@ server <- function(input, output, session) {
   }
   output$scenario_notes <- renderUI(scenario_notes())
 
-  # Termination shocks ---------------------------------------------------------
-  # Global warming paths with perfect geoengineering: none (the background),
-  # sustained (held from 2025), and terminated in each year (termination_path()).
+  # Geoengineering and termination shocks -------------------------------------
+  # Global warming paths with geoengineering: none (the background),
+  # sustained (limited from 2025), and terminated in each year (termination_path()).
   # They run only when asked, for the shown settings at the moment of the click.
-  TS_NOT_RUN <- "Press \"Run the termination scenarios\" to project the termination shocks."
+  TS_NOT_RUN <- "Press \"Run the geoengineering scenarios\" to project them."
   # The catch-up times of the comparison (positive numbers of a list).
   ts_compare_taus <- function(text) {
     x <- suppressWarnings(as.numeric(trimws(strsplit(text %||% "", ",")[[1]])))
@@ -2772,57 +3077,126 @@ server <- function(input, output, session) {
   # The alternatives of a run: each a forcing, an economy and a catch-up time
   # (the options as set, the compared one taking each of its values), with its
   # label.
-  ts_variants_of <- function(compare, forcing, economy, tau, forcings, economies, taus) {
-    one <- function(f, e, t) list(forcing = f, economy = e, tau = t)
+  # (and a geoengineering pattern, `sai`: "uniform", "mix" or a latitude; the
+  # CIDER model and fractions are those of the run.)
+  ts_variants_of <- function(compare, forcing, economy, tau, forcings, economies, taus, sai = "uniform",
+                             sais = character(0), model = NULL, fractions = NULL) {
+    one <- function(f, e, t, s = sai) list(forcing = f, economy = e, tau = t, sai = s)
     v <- switch(compare,
                 forcing = lapply(forcings, function(f) one(f, economy, tau)),
                 economy = lapply(economies, function(e) one(forcing, e, tau)),
                 tau = lapply(taus, function(t) one(forcing, economy, t)),
+                sai = lapply(sais, function(s) one(forcing, economy, tau, s)),
                 list(one(forcing, economy, tau)))
     for (i in seq_along(v)) {
       v[[i]]$label <- switch(compare, tau = sprintf("%s, tau = %g years", scenario_label(v[[i]]$forcing, v[[i]]$economy), v[[i]]$tau),
                              scenario_label(v[[i]]$forcing, v[[i]]$economy))
+      if (compare == "sai" || v[[i]]$sai != "uniform") {
+        v[[i]]$label <- paste0(v[[i]]$label, "; ", sai_label(v[[i]]$sai, model, fractions))
+      }
     }
     v
   }
+  # The injection fractions as set (named by latitude).
+  ts_fractions <- function() {
+    stats::setNames(vapply(CIDER_LATS, function(l) as.numeric(input[[paste0("ts_f_", l)]] %||% NA_real_), 0), CIDER_LATS)
+  }
   ts_inputs <- function() {
     compare <- input$ts_compare %||% "none"
-    list(compare = compare,
+    model <- input$ts_cider_model %||% "mean"
+    fractions <- ts_fractions()
+    list(compare = compare, model = model, fractions = fractions,
          variants = ts_variants_of(compare, input$ts_forcing, input$ts_econ %||% "follow", input$ts_tau,
                                    intersect(SCENARIO_CHOICES, input$ts_cmp_forcings), input$ts_cmp_economies,
-                                   ts_compare_taus(input$ts_cmp_taus)))
+                                   ts_compare_taus(input$ts_cmp_taus),
+                                   sai = if (identical(input$ts_sai, "cider")) "mix" else "uniform",
+                                   sais = intersect(TS_SAI_CHOICES, input$ts_cmp_sai), model = model,
+                                   fractions = fractions))
   }
+  # The background warming of a forcing (FaIR median, named by year).
+  ts_background <- function(forcing) {
+    g <- SCEN$gmt[SCEN$gmt$scenario == forcing, ]
+    stats::setNames(g$median, g$year)
+  }
+  # The CIDER pattern of alternative v of run r: NULL (uniform) or list(model,
+  # fractions).
+  ts_sai_of <- function(r, v) {
+    if (is.null(v$sai) || v$sai == "uniform") return(NULL)
+    list(model = r$cider_model, fractions = sai_fractions(v$sai, r$fractions))
+  }
+  cider_key <- function(model, fractions) paste(model, paste(signif(fractions, 4), collapse = "/"))
+  # The injection of alternative r (a run with one pattern) with CIDER's
+  # pattern, linear in the steady-state cooling per Tg (no saturation of the
+  # aerosol): the largest global cooling of the sustained path, its injection
+  # and the latitudes beyond the rate of the training runs; "" if uniform.
+  # (A new line, after the label of the alternative when there are several.)
+  ts_injection_text <- function(r, many = FALSE) {
+    sai <- ts_sai_of(r, r)
+    if (is.null(sai)) return("")
+    mix <- cider_mix(CIDER, sai$model, sai$fractions)
+    paths <- ts_paths_of(r)
+    years <- as.character(seq(PROJECTION_FROM, PROJECTION_TO))
+    cooling <- paths[[1]][years] - paths[[2]][years]
+    i <- which.max(cooling)
+    total <- cooling[[i]] * mix$tg_per_c
+    per <- total * mix$fractions
+    over <- names(per)[per > CIDER_TRAINING_TG]
+    paste0("\n", if (many) paste0(r$variant, ": "),
+           sprintf("injection up to %.0f Tg SO2/yr (%s, %.2f C of cooling; linear in CIDER's steady-state cooling per Tg)%s",
+                   total, years[[i]], cooling[[i]],
+                   if (length(over)) sprintf(", beyond the %g Tg/yr of the training runs at %s", CIDER_TRAINING_TG,
+                                             paste(over, collapse = ", ")) else ""))
+  }
+  # The limit of geoengineering as set: list(mode = "level" or "rate", value),
+  # and its key.
+  ts_target <- function() {
+    mode <- if (identical(input$ts_mode, "rate")) "rate" else "level"
+    list(mode = mode, value = as.numeric(if (mode == "rate") input$ts_rate else input$ts_held))
+  }
+  target_key <- function(mode, value) paste(mode, value)
   ts_run <- eventReactive(ts_runs(), {
     req(ts_runs() > 0)
     x <- ts_inputs()
-    validate(need(length(input$ts_years) > 0, "Select at least one termination year."),
+    target <- ts_target()
+    uses_cider <- any(vapply(x$variants, function(v) v$sai != "uniform", TRUE))
+    validate(need(isTRUE(target$value >= 0), "The limit of geoengineering must be a number of at least 0."),
              need(length(x$variants) > 0, "Select at least one alternative to compare."),
-             need(all(vapply(x$variants, function(v) isTRUE(v$tau > 0), TRUE)), "The catch-up time must be positive."))
+             need(all(vapply(x$variants, function(v) isTRUE(v$tau > 0), TRUE)), "The catch-up time must be positive."),
+             need(!uses_cider || !is.null(CIDER), "No CIDER patterns: run Rscript apps/response_explorer/build_cider.R."),
+             need(!("mix" %in% vapply(x$variants, `[[`, "", "sai")) || isTRUE(sum(pmax(x$fractions, 0), na.rm = TRUE) > 0),
+                  "The injection fractions must have a positive sum."))
     v1 <- x$variants[[1]]
-    # (forcing, economy, tau: those of the first alternative.)
-    list(specs = specs(), forcing = v1$forcing, held = as.numeric(input$ts_held),
-         years = sort(as.integer(input$ts_years)), tau = v1$tau, economy = v1$economy,
+    # (forcing, economy, tau, pattern: those of the first alternative.)
+    list(specs = specs(), forcing = v1$forcing, mode = target$mode, held = target$value,
+         years = sort(as.integer(input$ts_years)), tau = v1$tau, economy = v1$economy, sai = v1$sai,
+         cider_model = x$model, fractions = x$fractions,
          compare = x$compare, variants = x$variants, noise = noise_of(input$ts_noise, input$ts_noise_n),
-         no_gains = isTRUE(input$ts_no_gains))
+         no_gains = isTRUE(input$ts_no_gains), support_cap = isTRUE(input$ts_support_cap))
   })
-  ts_key <- function(sp, variants, held, years, noise, no_gains) {
+  ts_key <- function(sp, variants, held, years, noise, no_gains, cider, support_cap = FALSE) {
     paste(c(vapply(sp, function(s) paste(s$label, s$model$key, s$sd_mode, s$clim_mode, paste(s$cap, collapse = "/")), ""),
-            vapply(variants, function(v) paste(v$forcing, v$economy, v$tau), ""), held, years, noise_key(noise), no_gains),
+            vapply(variants, function(v) paste(v$forcing, v$economy, v$tau, v$sai), ""), held, years, noise_key(noise), no_gains,
+            cider, if (isTRUE(support_cap)) "support cap"),
           collapse = " || ")
   }
   ts_status <- function() {
     if (ts_runs() == 0) return(helpText(class = "mb-0", "Not run yet."))
     r <- ts_run()
-    current <- ts_key(specs(), ts_inputs()$variants, as.numeric(input$ts_held), sort(as.integer(input$ts_years)),
-                      noise_of(input$ts_noise, input$ts_noise_n), isTRUE(input$ts_no_gains))
-    if (!identical(current, ts_key(r$specs, r$variants, r$held, r$years, r$noise, r$no_gains))) {
+    x <- ts_inputs()
+    target <- ts_target()
+    current <- ts_key(specs(), x$variants, target_key(target$mode, target$value), sort(as.integer(input$ts_years)),
+                      noise_of(input$ts_noise, input$ts_noise_n), isTRUE(input$ts_no_gains), cider_key(x$model, x$fractions),
+                      isTRUE(input$ts_support_cap))
+    if (!identical(current, ts_key(r$specs, r$variants, target_key(r$mode, r$held), r$years, r$noise, r$no_gains,
+                                   cider_key(r$cider_model, r$fractions), isTRUE(r$support_cap)))) {
       return(helpText(class = "mb-0 text-warning-emphasis",
                       "Settings or options changed since the last run: press Run to update."))
     }
-    helpText(class = "mb-0", sprintf("Up to date: %d setting(s), %s, held at %.1f C, %d termination year(s); %s.",
+    helpText(class = "mb-0", sprintf("Up to date: %d setting(s), %s, %s, %d termination year(s); %s.",
                                      length(r$specs), paste(vapply(r$variants, `[[`, "", "label"), collapse = " | "),
-                                     r$held, length(r$years),
-                                     paste0(noise_label(r$noise), if (r$no_gains) "; gains ignored in the world aggregate")))
+                                     geo_target_text(r$mode, r$held), length(r$years),
+                                     paste0(noise_label(r$noise), if (r$no_gains) "; gains ignored in the world aggregate",
+                                            if (isTRUE(r$support_cap)) "; marginal effect capped at the sample support")))
   }
   output$ts_status <- renderUI(ts_status())
   # The alternative of the map, latitude chart and exceedances: the run with
@@ -2837,12 +3211,11 @@ server <- function(input, output, session) {
   ts_paths_of <- function(r) {
     g <- SCEN$gmt[SCEN$gmt$scenario == r$forcing, ]
     background <- stats::setNames(g$median, g$year)
-    held <- sprintf("%.1f C", r$held)
     paths <- c(stats::setNames(list(background), "no geoengineering"),
-               stats::setNames(list(termination_path(background, r$held)),
-                               paste("sustained at", held)))
+               stats::setNames(list(termination_path(background, r$held, mode = r$mode)),
+                               paste0("sustained, ", geo_target_text(r$mode, r$held))))
     for (y in r$years) {
-      paths[[paste("terminated in", y)]] <- termination_path(background, r$held, y, r$tau)
+      paths[[paste("terminated in", y)]] <- termination_path(background, r$held, y, r$tau, mode = r$mode)
     }
     paths
   }
@@ -2851,6 +3224,7 @@ server <- function(input, output, session) {
     r$forcing <- v$forcing
     r$economy <- v$economy
     r$tau <- v$tau
+    r$sai <- v$sai %||% "uniform"
     r$variant <- v$label
     r
   }
@@ -2874,20 +3248,26 @@ server <- function(input, output, session) {
     paths <- lapply(r$variants, function(v) ts_paths_of(ts_with(r, v)))
     jobs <- expand.grid(i = seq_along(r$specs), path = names(paths[[1]]), k = seq_along(r$variants),
                         stringsAsFactors = FALSE)
-    withProgress(message = if (is.null(region)) "Projecting the termination scenarios" else "Projecting the selected countries",
+    withProgress(message = if (is.null(region)) "Projecting the geoengineering scenarios" else "Projecting the selected countries",
                  value = 0, {
       lapply(seq_len(nrow(jobs)), function(j) {
         s <- r$specs[[jobs$i[j]]]
+        if (isTRUE(r$support_cap)) s <- with_support_cap(s)
         v <- r$variants[[jobs$k[j]]]
         ssp <- economy_of(v$forcing, v$economy)
         path <- jobs$path[j]
         incProgress(1 / nrow(jobs), detail = paste(s$label, "-", v$label, "-", path))
-        key <- paste(s$model$key, s$sd_mode, s$clim_mode, paste(s$cap, collapse = "/"), v$forcing, ssp, r$held, v$tau, path,
+        # (Without geoengineering the pattern does not matter.)
+        sai <- if (path != "no geoengineering") ts_sai_of(r, v)
+        key <- paste(s$model$key, s$sd_mode, s$clim_mode, paste(s$cap, collapse = "/"), v$forcing, ssp,
+                     target_key(r$mode, r$held), v$tau, path,
                      noise_key(r$noise), if (r$no_gains) "no gains", if (!is.null(region)) paste(region, collapse = "+"),
-                     sep = " | ")
-        if (is.null(projection_cache[[key]])) {
+                     if (!is.null(sai)) paste("CIDER", cider_key(sai$model, sai$fractions)),
+                     if (isTRUE(r$support_cap)) "support cap", sep = " | ")
+        # (Also when a saved projection lacks the T-only and P-only series.)
+        if (is.null(projection_cache[[key]]) || is.null(projection_cache[[key]]$global_by)) {
           projection_cache[[key]] <- project_with(s, v$forcing, ssp, r$noise, gmt = paths[[jobs$k[j]]][[path]],
-                                                  no_gains = r$no_gains, region = region)
+                                                  no_gains = r$no_gains, region = region, sai = sai)
         }
         list(variant = v$label, setting = s$label, n = s$n, path = path, result = projection_cache[[key]])
       })
@@ -2904,9 +3284,21 @@ server <- function(input, output, session) {
     region <- ts_region()
     if (is.null(region)) ts_projections_all() else ts_projections_for(region)
   })
+  # The global series of a projection for the chosen component (T and P, T
+  # only, P only); projections saved before the components were kept have
+  # only T and P.
+  ts_global_of <- function(result) {
+    component <- input$ts_component %||% "loss"
+    g <- result$global_by[[component]]
+    if (is.null(g)) {
+      validate(need(component == "loss", "This saved run has only the impact of T and P: press Run to update."))
+      g <- result$global
+    }
+    g
+  }
   ts_global <- reactive({
     do.call(rbind, lapply(ts_global_projections(), function(p) {
-      cbind(variant = p$variant, setting = p$setting, path = p$path, p$result$global)
+      cbind(variant = p$variant, setting = p$setting, path = p$path, ts_global_of(p$result))
     }))
   })
   observeEvent(ts_run(), {
@@ -2915,9 +3307,9 @@ server <- function(input, output, session) {
                                vapply(r$specs, `[[`, "", "label"))
     updateSelectInput(session, "ts_map_setting", choices = choices, selected = choices[[1]])
     updateSelectInput(session, "ts_map_year", choices = as.character(r$years),
-                      selected = as.character(r$years[[1]]))
+                      selected = if (length(r$years)) as.character(r$years[[1]]) else character(0))
     p <- names(ts_paths_of(r))
-    updateSelectInput(session, "ts_lat_paths", choices = p, selected = p[c(2, 3)])
+    updateSelectInput(session, "ts_lat_paths", choices = p, selected = utils::head(p[-1], 2))
     labels <- vapply(r$variants, `[[`, "", "label")
     updateSelectInput(session, "ts_variant", choices = labels, selected = labels[[1]])
   })
@@ -2959,7 +3351,12 @@ server <- function(input, output, session) {
          label = if (ref == "horizon") {
            h <- ts_sigma_setting()$model$horizon %||% c(1970L, 2023L)
            sprintf("the %d-%d mean", h[[1]], h[[2]])
-         } else sprintf("the trailing %s-year mean", ref))
+         } else sprintf("the trailing %s-year mean%s", ref,
+                        if (!is.null(spell_rule_of(ts_sigma_setting()$clim_mode)))
+                          paste(", held through", SPELL_RULE_SHORT[[spell_rule_of(ts_sigma_setting()$clim_mode)]]) else ""),
+         # A trailing reference follows the setting's spells (characteristics
+         # held through local spells), if it has them.
+         rule = if (ref != "horizon") spell_rule_of(ts_sigma_setting()$clim_mode))
   })
   # For each terminated path, by year: warming, its reference plus k SD, and
   # whether the warming exceeds it.
@@ -2968,12 +3365,15 @@ server <- function(input, output, session) {
     validate(need(isTRUE(k > 0), "k must be positive."))
     ref <- ts_reference()
     years <- seq(PROJECTION_FROM, PROJECTION_TO)
-    do.call(rbind, lapply(grep("^terminated in", names(paths), value = TRUE), function(p) {
-      d <- gmt_deviation(paths[[p]], years, ref$window, ref$horizon)
+    out <- do.call(rbind, lapply(grep("^terminated in", names(paths), value = TRUE), function(p) {
+      d <- gmt_deviation(paths[[p]], years, ref$window, ref$horizon, rule = ref$rule, s = sg$gmt)
       data.frame(path = p, termination = as.integer(sub("^terminated in ", "", p)), year = years,
                  warming = d$warming, threshold = d$reference + k * sg$gmt,
                  above = d$deviation > k * sg$gmt)
     }))
+    # (No termination: no rows.)
+    out %||% data.frame(path = character(0), termination = integer(0), year = integer(0), warming = numeric(0),
+                        threshold = numeric(0), above = logical(0))
   }
   ts_exceedance <- reactive(ts_exceedance_of(ts_paths(), ts_sigma()))
   # "2040: 12 years (2041-2052)", the years from the termination on.
@@ -2985,13 +3385,23 @@ server <- function(input, output, session) {
     }, "")
   }
 
-  # One panel per alternative of the run (a forcing and catch-up time; the
-  # economy changes only the population weights of the natural SD).
+  # The alternatives of run r with their own warming paths: one for each forcing
+  # and catch-up time (the economy and the geoengineering pattern leave the
+  # global paths unchanged).
+  ts_gmt_variants <- function(r) {
+    r$variants[!duplicated(vapply(r$variants, function(v) paste(v$forcing, v$tau), ""))]
+  }
+  # One panel per alternative with its own warming paths (the economy changes
+  # only the population weights of the natural SD: one panel, with the first
+  # alternative's); the injection of each CIDER alternative in the caption.
   ts_gmt_plot <- function() {
     validate(need(ts_runs() > 0, TS_NOT_RUN))
     r <- ts_run()
     rate <- identical(input$ts_gmt_measure, "rate")
-    parts <- lapply(r$variants, function(v) {
+    shown <- ts_gmt_variants(r)
+    many <- length(shown) > 1
+    injection <- vapply(r$variants, function(v) ts_injection_text(ts_with(r, v), length(r$variants) > 1), "")
+    parts <- lapply(shown, function(v) {
       rv <- ts_with(r, v)
       paths <- ts_paths_of(rv)
       sg <- ts_sigma_of(rv)
@@ -3011,7 +3421,7 @@ server <- function(input, output, session) {
           sprintf("%s: %.2f C per decade in %d", sub("^terminated in ", "", p), x$warming[i], x$year[i])
         }, "")
         return(list(d = cbind(variant = v$label, d), ex = NULL, sd = NA_real_,
-                    text = paste0(if (length(r$variants) > 1) paste0(v$label, ": "), paste(peaks, collapse = "; "))))
+                    text = paste0(if (many) paste0(v$label, ": "), paste(peaks, collapse = "; "))))
       }
       # The bands: for each terminated path, a vertical band from the first to
       # the last year its warming is above the reference climate plus k SD,
@@ -3022,7 +3432,7 @@ server <- function(input, output, session) {
         data.frame(path = e$path[1], start = min(e$year) - 0.5, end = max(e$year) + 0.5)
       })) else ex[0, ]
       list(d = cbind(variant = v$label, d), ex = if (nrow(ex)) cbind(variant = v$label, ex),
-           text = paste0(if (length(r$variants) > 1) paste0(v$label, ": "), paste(exceedance_text(ex0), collapse = "; ")),
+           text = paste0(if (many) paste0(v$label, ": "), paste(exceedance_text(ex0), collapse = "; ")),
            sd = sg$gmt)
     })
     d <- do.call(rbind, lapply(parts, `[[`, "d"))
@@ -3036,15 +3446,23 @@ server <- function(input, output, session) {
                 inherit.aes = FALSE, alpha = 0.15, colour = NA)
     }
     sds <- unique(round(vapply(parts, `[[`, 0, "sd"), 2))
-    many <- length(r$variants) > 1
-    caption <- if (rate) {
-      paste0(wrap_label(paste0(first_upper(RATE_TEXT), ". Fastest warming after each termination:"), if (many) 140 else 70),
-             "\n", paste(vapply(parts, `[[`, "", "text"), collapse = "\n"))
+    terminated <- length(r$years) > 0
+    # (One panel for several economies: the SD with the first one's population.)
+    first_sd <- !many && length(unique(vapply(r$variants, `[[`, "", "economy"))) > 1
+    width <- if (many) 140 else 70
+    injection <- vapply(sub("^\n", "", injection[nzchar(injection)]), wrap_label, "", width, USE.NAMES = FALSE)
+    caption <- if (!terminated) {
+      # No termination: no bands; the rate's definition and the injection only.
+      paste(c(if (rate) wrap_label(paste0(first_upper(RATE_TEXT), "."), width), injection), collapse = "\n")
+    } else if (rate) {
+      paste(c(wrap_label(paste0(first_upper(RATE_TEXT), ". Fastest warming after each termination:"), width),
+              vapply(parts, `[[`, "", "text"), injection), collapse = "\n")
     } else {
-      paste0(wrap_label(sprintf(
-        "Bands: from the first to the last year after the termination with warming above %s + %g SD of natural variability (1 SD = %s C of global warming). Years above it:",
-        ts_reference()$label, input$ts_k_gmt, paste(sprintf("%.2f", sds), collapse = " / ")), if (many) 140 else 70), "\n",
-        paste(vapply(parts, `[[`, "", "text"), collapse = "\n"))
+      paste(c(wrap_label(sprintf(
+        "Bands: from the first to the last year after the termination with warming above %s + %g SD of natural variability (1 SD = %s C of global warming%s). Years above it:",
+        ts_reference()$label, input$ts_k_gmt, paste(sprintf("%.2f", sds), collapse = " / "),
+        if (first_sd) sprintf(", population of %s", economy_of(shown[[1]]$forcing, shown[[1]]$economy)) else ""), width),
+        vapply(parts, `[[`, "", "text"), injection), collapse = "\n")
     }
     ggplot(d, aes(year, warming, colour = path)) +
       geom_vline(xintercept = PROJECTION_FROM, colour = GRID, linewidth = 0.5) +
@@ -3058,8 +3476,8 @@ server <- function(input, output, session) {
       scale_linetype_manual(values = c(`FALSE` = "solid", `TRUE` = "22"), guide = "none") +
       labs(x = NULL, y = if (rate) RATE_AXIS else "Global warming above 1850-1900 (C)",
            subtitle = if (many) "Background: FaIR median of each forcing"
-                      else sprintf("Background: %s (FaIR median); catch-up time %.1f years",
-                                   FORCING_LABELS[[r$forcing]], r$tau),
+                      else paste0(sprintf("Background: %s (FaIR median)", FORCING_LABELS[[r$forcing]]),
+                                  if (terminated) sprintf("; catch-up time %.1f years", r$tau)),
            caption = caption) +
       theme_explorer() +
       theme(plot.caption = element_text(colour = INK_MUTED, size = 9, hjust = 0),
@@ -3069,9 +3487,15 @@ server <- function(input, output, session) {
   # The heights of the charts: the global chart grows with the settings when
   # the alternatives are in columns.
   ts_many <- reactive(ts_runs() > 0 && length(ts_run()$variants) > 1)
+  # (Several panels of warming paths.)
+  ts_many_gmt <- reactive(ts_runs() > 0 && length(ts_gmt_variants(ts_run())) > 1)
   ts_global_height <- function() if (ts_many()) 160 + 230 * length(ts_run()$specs) else 460
   output$ts_charts <- renderUI({
-    if (ts_many()) {
+    if (ts_many() && !ts_many_gmt()) {
+      # The alternatives share the warming paths: one panel beside the global chart.
+      layout_columns(col_widths = c(4, 8), plotOutput("ts_gmt_plot", height = max(460, ts_global_height())),
+                     plotOutput("ts_global_plot", height = ts_global_height(), hover = hoverOpts("hover_ts", delay = 80)))
+    } else if (ts_many()) {
       tagList(plotOutput("ts_gmt_plot", height = 420),
               plotOutput("ts_global_plot", height = ts_global_height(), hover = hoverOpts("hover_ts", delay = 80)))
     } else {
@@ -3080,6 +3504,51 @@ server <- function(input, output, session) {
     }
   })
 
+  # Arrows of the T and P parts in 2100 (loss chart with T and P): for each
+  # geoengineering path, how its loss differs from that without geoengineering
+  # (same setting and alternative), split into the change of the T-only loss
+  # and of the P-only loss (pp of GDP), chained from the no-geoengineering loss:
+  # T solid, then P dashed, in the path's colour, one pair of arrows per path
+  # side by side after 2100, labelled with both changes. (The two parts add up
+  # in log points; in % the chain ends within the cross term of the total.)
+  ts_tp_arrows <- function(levels_setting, levels_variant) {
+    rows <- lapply(ts_global_projections(), function(p) {
+      gb <- p$result$global_by
+      if (is.null(gb)) return(NULL)
+      at <- function(k) gb[[k]]$estimate[gb[[k]]$year == PROJECTION_TO]
+      data.frame(variant = p$variant, setting = p$setting, path = p$path, total = at("loss"), T = at("loss_T"),
+                 P = at("loss_P"))
+    })
+    d <- do.call(rbind, rows)
+    if (is.null(d) || !any(d$path == "no geoengineering")) return(NULL)
+    base <- d[d$path == "no geoengineering", ]
+    d <- d[d$path != "no geoengineering", ]
+    if (!nrow(d)) return(NULL)
+    m <- match(paste(d$variant, d$setting), paste(base$variant, base$setting))
+    d$y0 <- base$total[m]
+    d$dT <- d$T - base$T[m]
+    d$dP <- d$P - base$P[m]
+    d <- d[!is.na(m), ]
+    # Side by side: path k of its panel at 2100 + 2 + 5 (k - 1), P 1.5 years on.
+    d$k <- stats::ave(seq_len(nrow(d)), d$variant, d$setting, FUN = seq_along)
+    d$x <- PROJECTION_TO + 2 + 5 * (d$k - 1)
+    d$path <- ts_run_colours(d$path)
+    d$setting <- factor(d$setting, levels = levels_setting)
+    d$variant <- factor(d$variant, levels = levels_variant)
+    arrow_head <- grid::arrow(length = grid::unit(0.14, "cm"), type = "closed")
+    seg_T <- d[abs(d$dT) > 1e-4, ]
+    seg_P <- d[abs(d$dP) > 1e-4, ]
+    list(
+      geom_segment(data = seg_T, aes(x = x, xend = x, y = y0, yend = y0 + dT, colour = path), inherit.aes = FALSE,
+                   linewidth = 0.7, linetype = "solid", arrow = arrow_head, show.legend = FALSE),
+      geom_segment(data = seg_P, aes(x = x + 1.5, xend = x + 1.5, y = y0 + dT, yend = y0 + dT + dP, colour = path),
+                   inherit.aes = FALSE, linewidth = 0.7, linetype = "22", arrow = arrow_head, show.legend = FALSE),
+      geom_text(data = d, aes(x = x + 2, y = y0 + dT + dP, label = sprintf("T %+.2f\nP %+.2f", dT, dP), colour = path),
+                inherit.aes = FALSE, hjust = 0, size = 2.7, lineheight = 0.9, show.legend = FALSE),
+      # (Room for the last labels.)
+      expand_limits(x = max(d$x) + 12)
+    )
+  }
   ts_global_plot <- function() {
     validate(need(ts_runs() > 0, TS_NOT_RUN))
     sp <- ts_run()$specs
@@ -3090,6 +3559,10 @@ server <- function(input, output, session) {
     d$variant <- ts_variant_factor(d$variant)
     d$path <- ts_run_colours(d$path)
     many <- length(ts_run()$variants) > 1
+    # The arrows of the T and P parts: loss chart, impact of T and P.
+    arrows <- if (measure == "loss" && identical(input$ts_component %||% "loss", "loss")) {
+      ts_tp_arrows(levels(d$setting), levels(d$variant))
+    }
     # Growth: the SSP's growth without climate change (the same for every
     # path), thin grey.
     baseline <- if (measure == "growth") {
@@ -3103,6 +3576,7 @@ server <- function(input, output, session) {
       baseline +
       (if (measure == "growth" && isTRUE(input$ts_history)) history_growth_layers(region_history(ts_region()))) +
       geom_line(aes(linetype = path == "no geoengineering"), linewidth = 0.9) +
+      arrows +
       (if (many) {
         # Side by side: the alternatives in columns, the settings in rows (one y
         # scale per row).
@@ -3112,22 +3586,107 @@ server <- function(input, output, session) {
         facet_wrap(~setting, ncol = min(3, nlevels(d$setting)), scales = y_scales(input$ts_common_y),
                    labeller = labeller(setting = function(x) wrap_label(x, 50)))
       }) +
+      # (Years on the axis up to 2100 only: the arrows sit after it.)
+      scale_x_continuous(breaks = function(lims) {
+        b <- pretty(c(lims[1], PROJECTION_TO))
+        b[b <= PROJECTION_TO]
+      }) +
       scale_colour_manual(values = ts_colours(), name = NULL, guide = guide_legend(ncol = 3)) +
       scale_fill_manual(values = ts_colours(), guide = "none") +
       scale_linetype_manual(values = c(`FALSE` = "solid", `TRUE` = "22"), guide = "none") +
       labs(x = NULL, y = measure_axis(measure, sp, ts_region()),
-           subtitle = wrap_label(sprintf("%s; %s%s%s%s", if (many) paste("Held at", sprintf("%.1f C", ts_run()$held)) else ts_run()$variants[[1]]$label,
+           subtitle = wrap_label(sprintf("%s; %s; %s%s%s%s", if (many) first_upper(geo_target_text(ts_run()$mode, ts_run()$held)) else ts_run()$variants[[1]]$label,
+                                         COMPONENT_TITLES[[input$ts_component %||% "loss"]],
                                          if (ts_run()$noise$type != "none") "mean over the noise paths; " else "",
                                          band_label(ts_run()$noise),
                                          region_note(ts_region(), lapply(ts_global_projections(), `[[`, "result")),
                                          if (measure == "growth") paste0("; grey dotted: the SSP's growth without climate change",
-                                                                         if (isTRUE(input$ts_history)) history_growth_note(region_history(ts_region()), region_name(ts_region()))) else ""),
+                                                                         if (isTRUE(input$ts_history)) history_growth_note(region_history(ts_region()), region_name(ts_region())))
+                                         else if (!is.null(arrows)) paste0("; arrows after ", PROJECTION_TO, ": the change of the ", PROJECTION_TO,
+                                                                         " loss from no geoengineering due to T (solid) and P (dashed), pp of GDP")
+                                         else ""),
                                  110)) +
       theme_explorer() +
       theme(strip.text = element_text(colour = INK_MUTED, size = 9.5, hjust = 0),
             strip.text.y = element_text(colour = INK_MUTED, size = 9, angle = 0, hjust = 0))
   }
   output$ts_global_plot <- renderPlot(ts_global_plot(), bg = SURFACE)
+
+  # Regional climate chart: the T and P of the global chart's countries (the
+  # world: all), population-weighted (SSP population of 2025 of each
+  # alternative), with the climate data of the map's setting; each path of
+  # each alternative, with the run's natural variability (the same noise draws
+  # as the GDP projection); in C and mm a year, or in SD of the region's
+  # natural variability from the exceedances' reference climate.
+  ts_climate <- reactive({
+    validate(need(ts_runs() > 0, TS_NOT_RUN))
+    r <- ts_run()
+    s <- ts_sigma_setting()
+    m <- s$model
+    weight <- m$weight %||% "population"
+    variability <- EXPLORER$variability[[paste(m$gdp, m$climate, weight, sep = " | ")]]
+    validate(need(!is.null(variability), "No historical variability for this setting's climate data."))
+    region <- ts_region()
+    units <- s$units
+    if (!is.null(region)) units <- units[units$GID_0 %in% region, ]
+    unit <- input$ts_clim_unit %||% "level"
+    ref <- ts_reference()
+    parts <- lapply(r$variants, function(v) {
+      rv <- ts_with(r, v)
+      sai <- ts_sai_of(r, v)
+      res <- tryCatch(
+        regional_climate(units, SCEN$pattern[[weight]], variability, ts_population_of(rv)[, as.character(PROJECTION_FROM)],
+                         ts_paths_of(rv), ts_background(v$forcing), m$horizon %||% c(1970L, 2023L),
+                         sai_pattern = if (!is.null(sai)) cider_mix(CIDER, sai$model, sai$fractions, weight)$pattern,
+                         noise = r$noise$type, n_paths = r$noise$n, unit = unit, window = ref$window, rule = ref$rule),
+        error = function(e) NULL)
+      validate(need(!is.null(res), "None of the selected countries has the climate data of this setting."))
+      res$data$variant <- v$label
+      res
+    })
+    list(data = do.call(rbind, lapply(parts, `[[`, "data")), n = parts[[1]]$n, sd = parts[[1]]$sd,
+         unit = unit, ref = ref, setting = s$label, noise = r$noise, region = region)
+  })
+  ts_clim_plot <- function() {
+    cl <- ts_climate()
+    d <- cl$data
+    sd_units <- cl$unit == "sd"
+    names_of <- if (sd_units) c(T = "Temperature (SD)", P = "Precipitation (SD)")
+                else c(T = "Temperature (C)", P = "Precipitation (mm a year)")
+    d$variable <- factor(names_of[d$variable], levels = names_of)
+    d$variant <- ts_variant_factor(d$variant)
+    d$path <- ts_run_colours(d$path)
+    many <- length(ts_run()$variants) > 1
+    with_noise <- "low" %in% names(d)
+    k <- input$ts_k_gmt
+    region <- if (is.null(cl$region)) "World" else first_upper(sub("'$", "", region_name(cl$region)))
+    ggplot(d, aes(year, estimate, colour = path, fill = path)) +
+      geom_hline(yintercept = 0, colour = INK_MUTED, linewidth = 0.4) +
+      (if (sd_units && isTRUE(k > 0)) geom_hline(yintercept = c(-k, k), colour = INK_MUTED, linewidth = 0.4, linetype = "dotted")) +
+      (if (with_noise) list(geom_ribbon(aes(ymin = low, ymax = high), alpha = 0.07, colour = NA),
+                            geom_line(aes(y = example), linewidth = 0.3, alpha = 0.6))) +
+      geom_line(aes(linetype = path == "no geoengineering"), linewidth = 0.9) +
+      (if (many) facet_grid(variable ~ variant, scales = "free_y", labeller = labeller(variant = function(x) wrap_label(x, 40)))
+       else facet_wrap(~variable, ncol = 2, scales = "free_y")) +
+      scale_colour_manual(values = ts_colours(), name = NULL, guide = guide_legend(ncol = 3)) +
+      scale_fill_manual(values = ts_colours(), guide = "none") +
+      scale_linetype_manual(values = c(`FALSE` = "solid", `TRUE` = "22"), guide = "none") +
+      labs(x = NULL, y = NULL,
+           title = sprintf("%s climate (%d countries, population-weighted)", region, cl$n),
+           subtitle = wrap_label(paste0(
+             sprintf("Climate data of %s. ", cl$setting),
+             if (sd_units) sprintf("Deviation from %s in SD of the region's natural variability (T %.2f C, P %.0f mm a year)%s",
+                                   cl$ref$label, cl$sd[["T"]], cl$sd[["P"]],
+                                   if (isTRUE(k > 0)) sprintf("; dotted: +-%g SD (the warming chart's k)", k) else "")
+             else sprintf("Change from the %d-%d climate", cl$ref$horizon[[1]], cl$ref$horizon[[2]]),
+             if (with_noise) sprintf("; %s: thick, mean over the noise paths; band, 95%% of them; thin, one noise path (the same natural variability in every path)",
+                                     noise_label(cl$noise))
+             else "; forced signal only (no natural variability)"), 140)) +
+      theme_explorer() +
+      theme(strip.text = element_text(colour = INK_MUTED, size = 9.5, hjust = 0),
+            strip.text.y = element_text(colour = INK_MUTED, size = 9, angle = 0, hjust = 0))
+  }
+  output$ts_clim_plot <- renderPlot(ts_clim_plot(), bg = SURFACE)
 
   output$readout_ts <- renderUI({
     if (ts_runs() == 0) return(NULL)
@@ -3145,30 +3704,104 @@ server <- function(input, output, session) {
   })
 
   # Map: the extra loss from terminating in the chosen year against sustained
-  # geoengineering, by country in 2100 (pp of GDP; negative: a larger loss).
+  # geoengineering, by country in 2100 (pp of GDP; negative: a larger loss);
+  # without termination years, sustained geoengineering against none.
   ts_map <- function() {
     validate(need(ts_runs() > 0, TS_NOT_RUN))
-    req(input$ts_map_setting, input$ts_map_year)
+    req(input$ts_map_setting)
     pr <- Filter(function(p) as.character(p$n) == input$ts_map_setting, ts_projections())
     sustained <- Filter(function(p) startsWith(p$path, "sustained"), pr)[[1]]$result$countries
-    terminated <- Filter(function(p) p$path == paste("terminated in", input$ts_map_year), pr)
-    req(length(terminated) == 1)
-    terminated <- terminated[[1]]$result$countries
-    a <- terminated[terminated$year == PROJECTION_TO, ]
-    b <- sustained[sustained$year == PROJECTION_TO, ]
-    difference <- a$loss - b$loss[match(a$iso3, b$iso3)]
+    target <- geo_target_text(ts_run()$mode, ts_run()$held)
+    if (length(ts_run()$years)) {
+      req(input$ts_map_year)
+      terminated <- Filter(function(p) p$path == paste("terminated in", input$ts_map_year), pr)
+      req(length(terminated) == 1)
+      a <- terminated[[1]]$result$countries
+      b <- sustained
+      legend <- "terminated minus\nsustained (pp)"
+      title <- sprintf("%d: termination in %s against sustained geoengineering (%s)", PROJECTION_TO,
+                       input$ts_map_year, target)
+    } else {
+      a <- sustained
+      b <- Filter(function(p) p$path == "no geoengineering", pr)[[1]]$result$countries
+      legend <- "sustained minus no\ngeoengineering (pp)"
+      title <- sprintf("%d: sustained geoengineering (%s) against none", PROJECTION_TO, target)
+    }
+    a <- a[a$year == PROJECTION_TO, ]
+    b <- b[b$year == PROJECTION_TO, ]
+    component <- input$ts_component %||% "loss"
+    difference <- a[[component]] - b[[component]][match(a$iso3, b$iso3)]
+    legend <- paste0(legend, "\n", COMPONENT_TITLES[[component]])
     limit <- max(abs(difference), na.rm = TRUE)
     ggplot(world_with(a$iso3, difference)) +
       geom_sf(aes(fill = value), colour = SURFACE, linewidth = 0.1) +
       scale_fill_gradient2(low = MAP_LOSS, mid = MAP_ZERO, high = MAP_GAIN, midpoint = 0,
                            limits = c(-limit, limit), na.value = MAP_NA,
-                           name = paste0(first_upper(quantity_of(ts_run()$specs)), ", terminated minus\nsustained (pp)")) +
-      labs(title = sprintf("%d: termination in %s against sustained geoengineering (%.1f C)",
-                           PROJECTION_TO, input$ts_map_year, ts_run()$held),
+                           name = paste0(first_upper(quantity_of(ts_run()$specs)), ", ", legend)) +
+      labs(title = title,
            subtitle = wrap_label(paste0(pr[[1]]$setting, "; ", ts_one()$variant))) +
       theme_map()
   }
   output$ts_map <- renderPlot(ts_map(), bg = SURFACE)
+
+  # Map of the regional pattern of the chosen alternative: the climate left
+  # when geoengineering offsets 1 C of global warming (global temperature
+  # unchanged), each country's CMIP6 change per C of warming plus CIDER's per C
+  # of SAI cooling: T t_slope - t_sai (C), P 100 (p_rel_slope - p_sai) (%),
+  # under the climate weights of the map's setting. Zero with the uniform
+  # pattern.
+  ts_sai_map <- function() {
+    validate(need(ts_runs() > 0, TS_NOT_RUN))
+    r <- ts_one()
+    sai <- ts_sai_of(r, r)
+    validate(need(!is.null(sai), paste("Uniform pattern: geoengineering that offsets global warming leaves every",
+                                       "country's climate unchanged. Choose a CIDER alternative to see its pattern.")))
+    weight <- ts_sigma_setting()$model$weight %||% "population"
+    mix <- cider_mix(CIDER, sai$model, sai$fractions, weight)
+    d <- merge(SCEN$pattern[[weight]], mix$pattern, by = "iso3")
+    is_T <- !identical(input$ts_sai_var, "P")
+    value <- if (is_T) d$t_slope - d$t_sai else 100 * (d$p_rel_slope - d$p_sai)
+    limit <- max(abs(value), na.rm = TRUE)
+    shares <- mix$shares[mix$shares > 0]
+    ggplot(world_with(d$iso3, value)) +
+      geom_sf(aes(fill = value), colour = SURFACE, linewidth = 0.1) +
+      (if (is_T) {
+        scale_fill_gradient2(low = "#2166ac", mid = MAP_ZERO, high = "#b2182b", midpoint = 0,
+                             limits = c(-limit, limit), na.value = MAP_NA, name = "T change (C)")
+      } else {
+        scale_fill_gradientn(colours = SCEN$palettes$prec_div, limits = c(-limit, limit), na.value = MAP_NA,
+                             name = "P change (%)")
+      }) +
+      labs(title = sprintf("%s left by geoengineering that offsets 1 C of global warming",
+                           if (is_T) "Temperature change" else "Precipitation change"),
+           subtitle = wrap_label(sprintf(
+             "%s. CMIP6 change per C of global warming plus %s's per C of SAI cooling; shares of the cooling: %s; %s weights",
+             r$variant, cider_model_label(sai$model),
+             paste(sprintf("%s %.0f%%", names(shares), 100 * shares), collapse = ", "), weight), 140)) +
+      theme_map()
+  }
+  if (!is.null(CIDER)) output$ts_sai_map <- renderPlot(ts_sai_map(), bg = SURFACE)
+
+  # What the injection fractions as set give (population weights).
+  output$ts_sai_info <- renderUI({
+    req(CIDER)
+    model <- input$ts_cider_model %||% "mean"
+    f <- ts_fractions()
+    if (!isTRUE(sum(pmax(f, 0), na.rm = TRUE) > 0)) {
+      return(helpText(class = "text-warning-emphasis", "The injection fractions must have a positive sum."))
+    }
+    mix <- cider_mix(CIDER, model, f)
+    e <- CIDER$efficiency[model == "mean" | CIDER$efficiency$model == model, ]
+    # (The mean of the models: the mean cooling per Tg of each latitude.)
+    e <- data.frame(lat = CIDER_LATS, cooling_per_tg = as.numeric(tapply(e$cooling_per_tg, e$lat, mean)[CIDER_LATS]))
+    shares <- mix$shares[mix$shares > 0]
+    helpText(class = "small", sprintf(
+      paste("%s, steady-state global cooling per Tg SO2/yr: %s. With these fractions: shares of the cooling %s;",
+            "1 C of cooling takes about %.0f Tg SO2/yr (linear: no saturation of the aerosol; CIDER is trained",
+            "on %g Tg/yr at one latitude)."),
+      first_upper(cider_model_label(model)), paste(sprintf("%s %.3f C", e$lat, e$cooling_per_tg), collapse = ", "),
+      paste(sprintf("%s %.0f%%", names(shares), 100 * shares), collapse = ", "), mix$tg_per_c, CIDER_TRAINING_TG))
+  })
 
   # Latitude chart: the share of the population exposed to years beyond k SD of
   # natural variability, by 5-degree latitude band and year, for each chosen path.
@@ -3183,9 +3816,23 @@ server <- function(input, output, session) {
     ref <- ts_reference()
     sign <- input$ts_sign %||% "warm"
     years <- seq(PROJECTION_FROM, PROJECTION_TO)
+    # With CIDER's pattern, geoengineering's own T pattern (the map setting's weights).
+    r <- ts_one()
+    sai <- ts_sai_of(r, r)
+    t_sai <- if (!is.null(sai)) {
+      mix <- cider_mix(CIDER, sai$model, sai$fractions, ts_sigma_setting()$model$weight %||% "population")
+      stats::setNames(mix$pattern$t_sai, mix$pattern$iso3)
+    }
+    background <- if (!is.null(sai)) ts_background(r$forcing)
+    # With spells, the paths of natural variability of the setting's climate data.
+    mm <- ts_sigma_setting()$model
+    clim_noise <- if (!is.null(ref$rule)) EXPLORER$variability[[paste(mm$gdp, mm$climate, mm$weight %||% "population", sep = " | ")]]
     d <- do.call(rbind, lapply(chosen, function(p) {
       cbind(path = p, exposure_by_latitude(paths[[p]], years, ref$window, ref$horizon, sg,
-                                           ts_population(), LATITUDE_SHARES, input$ts_k_lat, sign))
+                                           ts_population(), LATITUDE_SHARES, input$ts_k_lat, sign,
+                                           background = background, t_sai = t_sai, rule = ref$rule,
+                                           variability = clim_noise, noise = ts_run()$noise$type,
+                                           n_paths = if (ts_run()$noise$n > 0) ts_run()$noise$n else 200L))
     }))
     d$path <- factor(d$path, levels = chosen)
     baseline <- 100 * if (sign == "both") 2 * stats::pnorm(-input$ts_k_lat) else stats::pnorm(-input$ts_k_lat)
@@ -3199,10 +3846,15 @@ server <- function(input, output, session) {
       scale_y_continuous(breaks = seq(-60, 90, by = 30), expand = c(0, 0)) +
       labs(x = NULL, y = "Latitude (degrees)",
            title = sprintf("Share of the population with a year of T %s of natural variability", events),
-           subtitle = wrap_label(sprintf(
+           subtitle = wrap_label(paste0(sprintf(
              "%s; deviation from %s; each country's normal with its SD of detrended historical T (%s), population (%s) spread over its area; %.1f%% with no forced deviation",
              ts_one()$variant, ref$label,
-             ts_sigma_setting()$label, economy_of(ts_one()$forcing, ts_one()$economy), baseline), 140)) +
+             ts_sigma_setting()$label, economy_of(ts_one()$forcing, ts_one()$economy), baseline),
+             if (!is.null(ref$rule)) sprintf(
+               "; with spells, the share of %d paths of the forced signal plus natural variability (%s) beyond k SD of the held baseline",
+               if (ts_run()$noise$n > 0) ts_run()$noise$n else 200L,
+               if (ts_run()$noise$type == "none") "independent years" else tolower(names(VARIABILITY_CHOICES)[VARIABILITY_CHOICES == ts_run()$noise$type]))),
+             140)) +
       theme_explorer() +
       theme(strip.text = element_text(colour = INK_MUTED, size = 9.5, hjust = 0), legend.position = "right")
   }
@@ -3214,9 +3866,10 @@ server <- function(input, output, session) {
     many <- length(ts_run()$variants) > 1
     cell <- function(g, y) loss_text(g[g$year == y, ])
     out <- do.call(rbind, lapply(pr, function(p) {
-      g <- p$result$global
+      g <- ts_global_of(p$result)
       sustained <- Filter(function(q) q$variant == p$variant && q$setting == p$setting && startsWith(q$path, "sustained"), pr)[[1]]
-      s100 <- sustained$result$global$estimate[sustained$result$global$year == PROJECTION_TO]
+      gs <- ts_global_of(sustained$result)
+      s100 <- gs$estimate[gs$year == PROJECTION_TO]
       data.frame(Alternative = p$variant, Setting = p$setting, Path = p$path,
                  `World GDP 2050 (%)` = cell(g, 2050), `World GDP 2100 (%)` = cell(g, PROJECTION_TO),
                  `2100 against sustained (pp)` = sprintf("%+.2f", g$estimate[g$year == PROJECTION_TO] - s100),
@@ -3240,17 +3893,42 @@ server <- function(input, output, session) {
         "Perfect geoengineering: a climate with the same global temperature is the same with or",
         "without geoengineering, so each country's climate is its CMIP6 pattern times global warming,",
         "as in the climate scenarios. Background: the FaIR median warming of the chosen forcing.")),
+      if (!is.null(CIDER)) tags$li(paste(
+        "CIDER pattern (stratospheric aerosol injection by latitude): the global warming paths are the",
+        "same, but the geoengineering's change of global temperature, G(t) - B(t) (zero before 2025),",
+        "has its own regional pattern: each country's T is t_slope (B - ref) + t_sai (G - B) and its P",
+        "mean_P (p_rel_slope (B - ref) + p_sai (G - B)). The cooling is split across the injection",
+        "latitudes by fraction times each latitude's steady-state cooling per Tg SO2/yr, and t_sai and",
+        "p_sai mix the latitudes' patterns with those shares (P: relative to the model's own climatology,",
+        "times its global P change per C of cooling). Patterns and efficiencies: the last 20 years of",
+        "CIDER's 12 Tg/yr single-latitude runs, averaged over each country with the setting's climate",
+        "weights (population 2000 or area, as its climate data); by default the mean of the two models'",
+        "mixes (CESM2-WACCM6 and UKESM1, each with its own shares, patterns and injection), or one of them",
+        "for robustness.",
+        CIDER$source, "No injection -> AOD -> temperature dynamics: termination follows the catch-up",
+        "time tau as with the uniform pattern; the injection shown is linear (no aerosol saturation).",
+        "Caveats: trained over an SSP2-4.5 background; precipitation skill weak relative to",
+        "interannual variability; no AMOC, seasonal cycle or injection longitude; 60N and 60S are",
+        "spring injections.")),
       tags$li(paste(
-        "Sustained: from 2025 global warming is held at 1.5 C or 1.0 C (or the background where it is",
-        "lower; at 1.0 C this is an immediate cooling from today's warming of about 1.4 C, itself a",
-        "deviation for the damage model). Terminated in year T: held until T, then the gap to the",
-        "background closes exponentially, G(t) = B(t) - max(B(T) - H, 0) exp(-(t - T) / tau).")),
+        "Sustained, from 2025: a level limit holds global warming at H C, S(t) = min(B(t), H) (a level",
+        "below today's warming of about 1.4 C is an immediate cooling, itself a deviation for the damage",
+        "model; 0 is the preindustrial climate); a rate limit lets it rise by at most r C per decade,",
+        "S(t) = min(B(t), S(t-1) + r/10) (0 stops warming at the 2024 level). Terminated in year T:",
+        "sustained until T, then the gap to the background closes exponentially,",
+        "G(t) = B(t) - max(B(T) - S(T), 0) exp(-(t - T) / tau). With no termination year ticked, only",
+        "the background and sustained geoengineering run.")),
       tags$li(paste(
         "Damages: each setting's model and options, every country of its panel, losses accumulating",
         "from 2025 against no climate change, and the global loss weighted by the SSP's GDP, as in the",
         "climate scenarios, with the same options of natural variability (the same noise paths for",
         "every warming path). The map and the last column compare termination with sustained",
-        "geoengineering in 2100 (negative: termination costs more).")),
+        "geoengineering in 2100 (negative: termination costs more); without termination, the map",
+        "compares sustained geoengineering with none. With the marginal effect capped at the sample",
+        "support, beyond the setting's 1st and 99th percentiles of the deviations in the data each",
+        "squared arm goes on along its tangent at the edge (its climate interactions likewise): the",
+        "response goes on linearly with its slope there; inside the support, and with linear arms,",
+        "nothing changes.")),
       tags$li(paste(
         "Exceedances of natural variability (climate only, no damage model): the deviation of global",
         "warming from the reference climate (the trailing mean of the years before, or the horizon",
@@ -3284,12 +3962,18 @@ server <- function(input, output, session) {
                 paste(sprintf("%s %+.4f (SE %.4f, p = %.3g)", m$levels$term, m$levels$estimate,
                               m$levels$se, m$levels$p), collapse = "; "))
       } else ""
-      moderators <- if (m$moderators == "trailing") {
+      sd_text <- if (trailing_window(m$window) && any(m$units == "SD")) {
+        if (identical(m$dev_sd, "fixed")) "; the deviations over the country's fixed SD"
+        else "; the deviations over the trailing SD, 1/SD a control"
+      } else ""
+      moderators <- if (m$moderators %in% c("trailing", "spells")) {
         paste0("trailing characteristics (climate: ",
                if (!trailing_window(m$window)) "horizon mean"
-               else paste0("trailing ", sub("lag_", "", m$window), "-year mean"),
-               "; income: 5 years before; share: ", if (m$share_trailing) "5 years before" else "sample mean", ")")
-      } else "fixed characteristics (sample means)"
+               else paste0("trailing ", sub("lag_", "", m$window), "-year mean",
+                           if (!is.null(m$spell_rule)) paste0(", held through ", SPELL_RULE_SHORT[[m$spell_rule]])),
+               "; income: 5 years before; share: ", if (m$share_trailing) "5 years before" else "sample mean",
+               sd_text, ")")
+      } else paste0("fixed characteristics (sample means", sd_text, ")")
       effects <- m$effects %||% "both"
       effects_text <- if (effects == "year") "year effects only (no unit effects or trends)" else {
         paste(if (effects == "unit") "unit effects only (no year effects)" else "year and unit effects", "with", FE_SHORT[[m$fe]])
@@ -3542,11 +4226,14 @@ server <- function(input, output, session) {
            table_of(global_table()), scenario_notes())
     }
     termination_part <- if (ts_runs() > 0) {
-      card("Termination shocks: perfect geoengineering, 2025-2100",
+      card("Geoengineering and termination shocks, 2025-2100",
            tags$div(class = "muted", ts_status()),
-           tags$p(class = "muted", paste0("Global chart: ", measure_text(input$ts_measure), ".")),
-           if (ts_many()) tagList(chart(ts_gmt_plot, 420, 1180), chart(ts_global_plot, ts_global_height(), 1180))
-           else pair(chart(ts_gmt_plot, 460, 520), chart(ts_global_plot, 460, 1040), "1fr 2fr"),
+           tags$p(class = "muted", paste0("Global chart: ", measure_text(input$ts_measure), "; ",
+                                          COMPONENT_TITLES[[input$ts_component %||% "loss"]], ".")),
+           if (ts_many_gmt()) tagList(chart(ts_gmt_plot, 420, 1180), chart(ts_global_plot, ts_global_height(), 1180))
+           else pair(chart(ts_gmt_plot, max(460, ts_global_height()), 520), chart(ts_global_plot, ts_global_height(), 1040),
+                     "1fr 2fr"),
+           chart(ts_clim_plot, 520, 1180),
            chart(ts_map, 380, 1180),
            if (length(input$ts_lat_paths)) chart(ts_lat_plot, 420, 1180),
            table_of(ts_table()), ts_notes())

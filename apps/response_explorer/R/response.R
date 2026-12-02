@@ -133,12 +133,50 @@ N_DRAWS <- 2000
 
 # Value of an arm term (column suffix) at deviation x (SD); "_sym" and "_sym2"
 # are the unsplit deviation and its square (symmetric models).
-arm_value <- function(suffix, x) {
+# `edge`: NULL, or the support of the deviations c(low, high) (projections
+# with the marginal effect capped at the support): beyond an edge e each
+# squared arm goes on along its tangent there, e^2 + 2 e (|x| - e), so the
+# response goes on linearly with its slope at the edge (unchanged inside).
+arm_value <- function(suffix, x, edge = NULL) {
+  sq <- function(z, e) if (is.null(e)) z^2 else ifelse(z > e, e^2 + 2 * e * (z - e), z^2)
+  hi <- if (!is.null(edge)) edge[[2]]
+  lo <- if (!is.null(edge)) -edge[[1]]
   switch(suffix,
          "_pos" = pmax(x, 0), "_neg" = pmax(-x, 0),
-         "_pos2" = pmax(x, 0)^2, "_neg2" = pmax(-x, 0)^2,
-         "_sym" = x, "_sym2" = x^2,
+         "_pos2" = sq(pmax(x, 0), hi), "_neg2" = sq(pmax(-x, 0), lo),
+         "_sym" = x, "_sym2" = if (is.null(edge)) x^2 else ifelse(x >= 0, sq(pmax(x, 0), hi), sq(pmax(-x, 0), lo)),
          stop("Unknown arm ", suffix))
+}
+# The support edges c(low, high) of model's deviations of variable v for its
+# terms of the unit (none for those of the first difference):
+# model$support_edge[[v]], set only for projections capped at the support.
+support_edge <- function(model, v, diff = FALSE) {
+  if (isTRUE(diff)) NULL else model$support_edge[[v]]
+}
+# The arm term `suffix` of deviations x (a vector, or a list of them, see
+# term_inputs()) for the terms of the unit or of its first difference (`diff`).
+# Deviations held through spells come in pairs: x (d) for the warm or wet
+# side, x_neg (d_neg) for the cold or dry side (spell_deviations()); the
+# unsplit terms then join the two sides.
+arm_of <- function(x, suffix, diff = FALSE, edge = NULL) {
+  if (!is.list(x) || is.null(x$x_neg)) return(arm_value(suffix, term_inputs(x, diff), edge))
+  up <- term_inputs(x, diff)
+  down <- if (diff) x$d_neg else x$x_neg
+  joined <- function() pmax(up, 0) - pmax(-down, 0)
+  switch(suffix, "_pos" = , "_pos2" = arm_value(suffix, up, edge), "_neg" = , "_neg2" = arm_value(suffix, down, edge),
+         "_sym" = joined(), "_sym2" = arm_value("_sym2", joined(), edge), stop("Unknown arm ", suffix))
+}
+# The deviations a model enters for the spell deviations `up` and `down` (as
+# model_deviations(), for each side): list(x, x_neg) and with a first
+# difference d, d_neg.
+model_spell_deviations <- function(model, up, down, years = NULL) {
+  if (isTRUE(model$both)) {
+    return(list(x = up, d = difference_path(up, years), x_neg = down, d_neg = difference_path(down, years)))
+  }
+  if (isTRUE(model$diff)) {
+    return(list(x = difference_path(up, years), x_neg = difference_path(down, years)))
+  }
+  list(x = up, x_neg = down)
 }
 
 # The weights of the lags of the NRK filter of variable v for a country:
@@ -340,7 +378,7 @@ deviation_weights <- function(model, v, x, modifiers, years = NULL, lags = NULL)
   for (k in intersect(unique(st$lag[st$variable == v]), lags %||% st$lag)) {
     at <- lagged_inputs(x, mods, k, years)
     for (j in which(st$variable == v & st$lag == k)) {
-      G[, j] <- arm_value(st$suffix[[j]], term_inputs(at$x, st$diff[[j]])) *
+      G[, j] <- arm_of(at$x, st$suffix[[j]], st$diff[[j]], support_edge(model, v, st$diff[[j]])) *
         (if (is.na(st$modifier[[j]])) 1 else at$mods[, st$modifier[[j]]]) *
         (if (st$scaled[[j]]) at$mods[, paste0("idol_", v)] else 1) *
         (if (is.na(st$expo[[j]])) 1 else at$mods[, st$expo[[j]]])
@@ -443,7 +481,7 @@ growth_matrix <- function(beta, model, v, x, modifiers, cap, paired = FALSE, yea
       x_k <- term_inputs(at$x, block$diff[[1]])
       for (suffix in unique(block$suffix)) {
         terms <- block[block$suffix == suffix, ]
-        a <- arm_value(suffix, x_k)
+        a <- arm_of(at$x, suffix, block$diff[[1]], support_edge(model, v, block$diff[[1]]))
         own_term <- terms$term[is.na(terms$modifier)]
         own <- if (!length(own_term)) zero else if (paired) beta[, own_term, drop = FALSE] else {
           matrix(beta[, own_term], nrow = n, ncol = nrow(beta), byrow = TRUE)
@@ -529,6 +567,158 @@ baseline_shift <- function(a, window, from = 0) {
   vapply(out, function(t) mean(a[years >= t - window & years <= t - 1]), 0)
 }
 
+# Long-run climate of the interactions (clim_mode): "fixed" (the country's),
+# "baseline" (plus the shift of the trailing mean) or "spells_<rule>" (the
+# shift of the trailing mean, held through the local spells of `rule`).
+# The rules, as in the fixed-baseline sections of weather_arms_robustness.Rmd:
+#   sigma  one-SD spells (fix_sigma_spells(), functions/climate_runs.R): a warm
+#          (wet) spell starts at the year before a rise and holds that year's
+#          trailing mean; it ends with a fall larger than the SD or with the
+#          third consecutive smaller fall (a rise resets the count);
+#   runs   runs: held from the year before the first rise through the
+#          consecutive rises, ending with the first year that does not rise;
+#   side   spells above or below the baseline (fix_spells()): a warm (wet)
+#          spell starts in a year above its trailing mean, holds it, and ends
+#          with the first year at or below the held mean.
+# Cold (dry) spells alike with the signs reversed.
+SPELL_RULES <- c("One-SD spells (end with a fall beyond 1 SD or the 3rd fall in a row)" = "sigma",
+                 "Runs (consecutive rises or falls)" = "runs",
+                 "Spells above or below the held baseline" = "side")
+SPELL_RULE_SHORT <- c(sigma = "one-SD spells", runs = "runs", side = "above/below spells")
+SPELL_MAX_REVERSALS <- 3L
+follows_baseline <- function(clim_mode) clim_mode == "baseline" || startsWith(clim_mode, "spells_")
+spell_rule_of <- function(clim_mode) if (startsWith(clim_mode, "spells_")) sub("^spells_", "", clim_mode)
+
+# The trailing mean `mu` of series `x` (years x paths, consecutive years;
+# vectors: one path) held through the local spells of `rule` in either
+# direction: in a spell, the trailing mean of its first year (the year before
+# the first rise or fall for "sigma" and "runs"); where a warm and a cold
+# spell overlap, the older one's. `s`: the SD of the deviations (scalar, or
+# one per year), the threshold of the "sigma" rule.
+spell_held_mean <- function(x, mu, s, rule = "sigma", max_reversals = SPELL_MAX_REVERSALS) {
+  up <- spell_hold(x, mu, s, rule, 1, max_reversals)
+  down <- spell_hold(x, mu, s, rule, -1, max_reversals)
+  ifelse(up$position > 0L & up$position >= down$position, up$mean,
+         ifelse(down$position > 0L, down$mean, as.matrix(mu)))
+}
+# The trailing moments (mean `mu`, SD `s`) of series `x` (years x paths,
+# consecutive years) held through its spells of `rule` in direction `d` (1:
+# warm or wet, -1: cold or dry), as fix_sigma_spells() and fix_spells(): in a
+# spell, the moments of its first year (the year before the first rise or fall
+# for "sigma" and "runs"); outside spells, the moving ones. Returns the held
+# mean and SD and the position in the spell (0 outside), years x paths.
+spell_hold <- function(x, mu, s, rule = "sigma", d = 1, max_reversals = SPELL_MAX_REVERSALS) {
+  stopifnot(rule %in% SPELL_RULES)
+  x <- as.matrix(x)
+  mu <- as.matrix(mu)
+  n <- nrow(x)
+  k <- ncol(x)
+  s <- matrix(s, n, k)
+  out <- mu
+  out_sd <- s
+  position <- matrix(0L, n, k)
+  p <- integer(k)
+  held <- held_sd <- rep(NA_real_, k)
+  reversals <- integer(k)
+  if (rule == "side") {
+    for (i in seq_len(n)) {
+      on <- is.finite(x[i, ]) & is.finite(held) & d * (x[i, ] - held) > 0
+      cont <- p > 0L & on
+      fresh <- !cont
+      held[fresh] <- mu[i, fresh]
+      held_sd[fresh] <- s[i, fresh]
+      starts <- fresh & is.finite(x[i, ]) & is.finite(held) & d * (x[i, ] - held) > 0
+      p[cont] <- p[cont] + 1L
+      p[fresh] <- 0L
+      p[starts] <- 1L
+      inside <- p > 0L
+      out[i, inside] <- held[inside]
+      out_sd[i, inside] <- held_sd[inside]
+      position[i, ] <- p
+    }
+  } else {
+    for (i in seq_len(n)[-1]) {
+      change <- d * (x[i, ] - x[i - 1L, ])
+      ok <- is.finite(change)
+      if (rule == "runs") {
+        cont <- p > 0L & ok & change > 0
+      } else {
+        r <- ifelse(ok & change < 0, reversals + 1L, 0L)
+        cont <- p > 0L & ok & change >= -held_sd & r < max_reversals
+        cont[is.na(cont)] <- FALSE
+        reversals[cont] <- r[cont]
+      }
+      starts <- !cont & ok & change > 0 & is.finite(mu[i - 1L, ]) & is.finite(s[i - 1L, ])
+      p[cont] <- p[cont] + 1L
+      p[!cont] <- 0L
+      held[starts] <- mu[i - 1L, starts]
+      held_sd[starts] <- s[i - 1L, starts]
+      reversals[starts] <- 0L
+      p[starts] <- 2L
+      inside <- p > 0L
+      out[i, inside] <- held[inside]
+      out_sd[i, inside] <- held_sd[inside]
+      position[i, ] <- p
+    }
+  }
+  list(mean = out, sd = out_sd, position = position)
+}
+# The deviations of series `x` (years x paths) from its trailing moments (`mu`,
+# `s`) held through its spells of `rule`, in each direction: list(up, down),
+# (x - held mean) / held SD (with `scaled` FALSE, absolute units: x - held
+# mean; `s` then only the threshold of the one-SD rule). The warm (wet) arms
+# take `up`, the cold (dry) arms `down`.
+spell_deviations <- function(x, mu, s, rule, scaled = TRUE) {
+  x <- as.matrix(x)
+  lapply(c(up = 1, down = -1), function(d) {
+    h <- spell_hold(x, mu, s, rule, d)
+    if (scaled) (x - h$mean) / h$sd else x - h$mean
+  })
+}
+
+# Shift of the long-run climate of the interactions in the years from `from`
+# for anomaly path `a` (named by year, consecutive years) under clim_mode
+# "spells_<rule>": the trailing mean of `a` held through its spells, found from
+# `pre` years after the first year of `a` (by default a full window). `s`: the
+# SD of the deviations, scalar or one per year of `a`.
+spell_shift <- function(a, window, from, rule, s, pre = window) {
+  years <- as.integer(names(a))
+  if (!is.finite(window)) return(rep(0, sum(years >= from)))
+  start <- min(years) + pre
+  keep <- years >= start
+  mu <- baseline_shift(a, window, start)
+  if (length(s) > 1L) s <- s[keep]
+  held <- drop(spell_held_mean(a[keep], mu, s, rule))
+  held[years[keep] >= from]
+}
+# The deviations of the years from `from` of anomaly path `a` (named by year,
+# consecutive) held through its spells of `rule` (spell_deviations()): against
+# the trailing mean of the anomalies and the trailing SD widened by them
+# (trailing_sd(), `sd_mode` "moving"; "fixed": `sd` itself), held through each spell, found from `pre` years
+# after the first year of `a`; in absolute units (`scaled` FALSE) the
+# anomalies less the held mean. list(up, down).
+spell_deviation_path <- function(a, sd, window, rule, from = 0, pre = window, scaled = TRUE, sd_mode = "moving") {
+  years <- as.integer(names(a))
+  start <- min(years) + pre
+  keep <- years >= start
+  mu <- baseline_shift(a, window, start)
+  s <- trailing_sd(a, sd, window, sd_mode)
+  if (length(s) > 1L) s <- s[keep]
+  dev <- spell_deviations(a[keep], mu, s, rule, scaled)
+  lapply(dev, function(x) drop(x)[years[keep] >= from])
+}
+# The SD of the deviations of each year of anomaly path `a`: `sd`, or with
+# sd_mode "moving" widened by the variance of the anomalies of the window
+# before (as deviation_path()).
+trailing_sd <- function(a, sd, window, sd_mode = "fixed") {
+  if (sd_mode != "moving" || !is.finite(window)) return(sd)
+  years <- as.integer(names(a))
+  vapply(years, function(t) {
+    past <- a[years >= t - window & years <= t - 1]
+    if (length(past)) sqrt(sd^2 + mean((past - mean(past))^2)) else sd
+  }, 0)
+}
+
 # Deviations (SD) of the years from `from` given the anomaly path `a` (named by
 # year). Horizon baseline: against the long-run mean with the long-run SD.
 # Trailing baseline of `window` years: against the mean of the anomalies of the
@@ -561,11 +751,23 @@ gdp_path <- function(model, v, country, type, delta, horizon, sd_mode = "fixed",
   sd <- deviation_scale(model, country, v)
   if (identical(of_variable(model$units, v), "absolute")) sd_mode <- "fixed"
   a <- anomaly_path(type, delta, horizon, window, ramp_years)
-  x <- if (identical(model$window, "nrk")) innovation_path(a, filter_lags(model, country, v), sd)
-       else deviation_path(a, sd, window, sd_mode)
-  x <- model_deviations(model, x)
+  spells <- !is.null(spell_rule_of(clim_mode)) && is.finite(window)
+  x <- if (spells) {
+    # Held through spells: a pair of deviations, the warm (wet) and the cold
+    # (dry) side's (spells found from the year before the shift).
+    dev <- spell_deviation_path(a, sd, window, spell_rule_of(clim_mode), 0, pre = window - 1,
+                                scaled = !identical(of_variable(model$units, v), "absolute"), sd_mode = sd_mode)
+    model_spell_deviations(model, dev$up, dev$down)
+  } else {
+    model_deviations(model, if (identical(model$window, "nrk")) innovation_path(a, filter_lags(model, country, v), sd)
+                            else deviation_path(a, sd, window, sd_mode))
+  }
   n <- n_inputs(x)
-  shift <- if (clim_mode == "baseline") baseline_shift(a, window) else rep(0, n)
+  # (Spells: found from the year before the shock, the first that can start one.)
+  shift <- if (clim_mode == "baseline") baseline_shift(a, window)
+           else if (follows_baseline(clim_mode)) {
+             spell_shift(a, window, 0, spell_rule_of(clim_mode), trailing_sd(a, sd, window, sd_mode), pre = window - 1)
+           } else rep(0, n)
   # The modifiers of each year: the long-run climate of v shifted with the
   # baseline, this year's and last year's value with the anomalies (and their
   # spline terms recomputed).
