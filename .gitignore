@@ -23,3 +23,5 @@ data/kummu2025/cache
 # outliers (plain git, no LFS).
 data/*
 !data/growth_outlier_causes*.csv
+
+python/__pycache__/
