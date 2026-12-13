@@ -47,11 +47,17 @@ def natural_forcing(datain):
     return solar, volcanic, trend_shape
 
 
-def build_fair(scenario, datain, stochastic=True):
+def build_fair(scenario, datain, stochastic=True, members=None):
     """stochastic=False switches off internal variability (sigma_eta, sigma_xi):
     each member's forced response only."""
     df_configs = read_configs(datain)
-    configs = np.array(list(df_configs.index))
+    if members is not None:
+        # One config per entry: the calibrated member at that position (0-based),
+        # repeated as needed (e.g. one config per GSA run), labelled 0..n-1.
+        df_configs = df_configs.iloc[np.asarray(members, dtype=int)]
+        configs = np.arange(len(df_configs))
+    else:
+        configs = np.array(list(df_configs.index))
     solar, volcanic, trend_shape = natural_forcing(datain)
 
     f = FAIR(ch4_method="Thornhill2021")
@@ -73,10 +79,10 @@ def build_fair(scenario, datain, stochastic=True):
     fill(f.climate_configs["gamma_autocorrelation"], df_configs["gamma"].values.squeeze())
     fill(f.climate_configs["sigma_eta"], df_configs["sigma_eta"].values.squeeze())
     fill(f.climate_configs["sigma_xi"], df_configs["sigma_xi"].values.squeeze())
-    fill(f.climate_configs["seed"], df_configs["seed"])
+    fill(f.climate_configs["seed"], df_configs["seed"].values)
     fill(f.climate_configs["stochastic_run"], bool(stochastic))
     fill(f.climate_configs["use_seed"], True)
-    fill(f.climate_configs["forcing_4co2"], df_configs["F_4xCO2"])
+    fill(f.climate_configs["forcing_4co2"], df_configs["F_4xCO2"].values)
 
     f.fill_species_configs()
     fill(f.species_configs["iirf_0"], df_configs["r0"].values.squeeze(), specie="CO2")
@@ -91,14 +97,14 @@ def build_fair(scenario, datain, stochastic=True):
     fill(f.species_configs["baseline_emissions"], 0.08602230754, specie="N2O")
     for sp in ["BC", "CH4", "N2O", "NH3", "NOx", "OC", "Sulfur", "VOC",
                "Equivalent effective stratospheric chlorine"]:
-        fill(f.species_configs["erfari_radiative_efficiency"], df_configs[f"ari {sp}"], specie=sp)
+        fill(f.species_configs["erfari_radiative_efficiency"], df_configs[f"ari {sp}"].values, specie=sp)
     for sp in ["CO2", "CH4", "N2O", "Stratospheric water vapour", "Contrails",
                "Light absorbing particles on snow and ice", "Land use"]:
         fill(f.species_configs["forcing_scale"], df_configs[f"scale {sp}"].values.squeeze(), specie=sp)
     for sp in MINOR_GHG:
         fill(f.species_configs["forcing_scale"], df_configs["scale minorGHG"].values.squeeze(), specie=sp)
     for sp in ["CH4", "N2O", "Equivalent effective stratospheric chlorine", "CO", "VOC", "NOx"]:
-        fill(f.species_configs["ozone_radiative_efficiency"], df_configs[f"o3 {sp}"], specie=sp)
+        fill(f.species_configs["ozone_radiative_efficiency"], df_configs[f"o3 {sp}"].values, specie=sp)
     fill(f.species_configs["forcing_efficacy"], 0.6, specie="Volcanic")
     fill(f.species_configs["baseline_concentration"], df_configs["co2_concentration_1750"].values.squeeze(),
          specie="CO2")
