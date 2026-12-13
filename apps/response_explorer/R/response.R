@@ -137,8 +137,16 @@ N_DRAWS <- 2000
 # with the marginal effect capped at the support): beyond an edge e each
 # squared arm goes on along its tangent there, e^2 + 2 e (|x| - e), so the
 # response goes on linearly with its slope at the edge (unchanged inside).
+# With attr(edge, "mode") == "level" (termination GSA, 2026-12-12) the
+# effect is instead held at its value at the edge: x is clamped to
+# [edge[1], edge[2]] before every arm, linear and squared alike (6 SD beyond
+# the edge has the effect of the edge).
 arm_value <- function(suffix, x, edge = NULL) {
-  sq <- function(z, e) if (is.null(e)) z^2 else ifelse(z > e, e^2 + 2 * e * (z - e), z^2)
+  if (identical(attr(edge, "mode"), "level")) {
+    x <- pmin(pmax(x, edge[[1]]), edge[[2]])
+    edge <- NULL
+  }
+  sq <-function(z, e) if (is.null(e)) z^2 else ifelse(z > e, e^2 + 2 * e * (z - e), z^2)
   hi <- if (!is.null(edge)) edge[[2]]
   lo <- if (!is.null(edge)) -edge[[1]]
   switch(suffix,
@@ -164,7 +172,7 @@ arm_of <- function(x, suffix, diff = FALSE, edge = NULL) {
   down <- if (diff) x$d_neg else x$x_neg
   joined <- function() pmax(up, 0) - pmax(-down, 0)
   switch(suffix, "_pos" = , "_pos2" = arm_value(suffix, up, edge), "_neg" = , "_neg2" = arm_value(suffix, down, edge),
-         "_sym" = joined(), "_sym2" = arm_value("_sym2", joined(), edge), stop("Unknown arm ", suffix))
+         "_sym" = arm_value("_sym", joined(), edge), "_sym2" = arm_value("_sym2", joined(), edge), stop("Unknown arm ", suffix))
 }
 # The deviations a model enters for the spell deviations `up` and `down` (as
 # model_deviations(), for each side): list(x, x_neg) and with a first
