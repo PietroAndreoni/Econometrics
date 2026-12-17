@@ -52,3 +52,24 @@ add_soviet_collapse <- function(panel, windows = SOVIET_COLLAPSE_WINDOWS) {
 add_yugoslav_collapse <- function(panel, windows = YUGOSLAV_COLLAPSE_WINDOWS) {
   add_collapse_dummies(panel, windows, "yug_collapse_year")
 }
+
+# War years (added 2026-12-17, as in hybrid_arms_search.R): one column per war,
+# built as the collapse dummies (the year of the war for its countries, "1" its
+# first year, ...; "none" otherwise), entered as i(<column>, ref = "none").
+# Windows from the wars' calendar dates, not from the growth data:
+#   Iran-Iraq war, Sep 1980 - Aug 1988: IRN, IRQ 1980-1988;
+#   Gulf war (Iraqi invasion of Kuwait, Aug 1990, to the liberation, Feb 1991):
+#     KWT, IRQ 1990-1991;
+#   Lebanese civil war, Apr 1975 - Oct 1990: LBN 1975-1990.
+# A war of one country (Lebanon) has a dummy for each of its years: its rows
+# leave the identification, as if dropped.
+WAR_WINDOWS <- list(
+  iran_iraq_war_year = list(IRN = 1980:1988, IRQ = 1980:1988),
+  gulf_war_year = list(KWT = 1990:1991, IRQ = 1990:1991),
+  lebanon_war_year = list(LBN = 1975:1990)
+)
+
+add_war_years <- function(panel, windows = WAR_WINDOWS) {
+  for (column in names(windows)) panel <- add_collapse_dummies(panel, windows[[column]], column)
+  panel
+}

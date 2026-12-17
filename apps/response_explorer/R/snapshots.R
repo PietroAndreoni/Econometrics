@@ -10,8 +10,8 @@ default_model_inputs <- function(gdp = "PWT") {
   list(gdp = gdp, climate = "ERA5", outcome = "log", baseline = "20-year", style = "simple",
        weight = "population", units_T = "SD", units_P = "SD", fe = "quadratic", effects = "both",
        convergence = "none", convergence_iv = FALSE, quad_T = "none", quad_P = "none",
-       form_T = "Quadratic arms", form_P = "Quadratic arms", symmetric_T = FALSE, symmetric_P = FALSE,
-       use_lags = FALSE, lags = 5, inter_T = DEFAULT_MODIFIERS$inter_T, inter_P = DEFAULT_MODIFIERS$inter_P,
+       arm_pos_T = "sq", arm_neg_T = "sq", arm_pos_P = "sq", arm_neg_P = "sq", symmetric_T = FALSE, symmetric_P = FALSE,
+       use_lags = FALSE, lags = 5, use_leads = FALSE, leads = 1, inter_T = DEFAULT_MODIFIERS$inter_T, inter_P = DEFAULT_MODIFIERS$inter_P,
        low_threshold = round(EXPLORER$low_income[[gdp]]), moderators = "trailing", share_trailing = FALSE,
        income_form_T = "dollars", income_form_P = "standard", xi_T = 0.6, xi_P = 0,
        exposure_mode = "none", exposure_channels = "both", exp_hot_src = "tmpmax", exp_hot_value = 29,
@@ -19,7 +19,7 @@ default_model_inputs <- function(gdp = "PWT") {
        exposure_mode_P = "none", exposure_channels_P = "both", exp_wet_type = "pct", exp_wet_pct = "0.99",
        exp_wet_abs = "20", exp_wet_measure = "dd", exp_dry_value = "1", exp_dry_measure = "days",
        spell_rule = "sigma", dev_sd = "trailing", cap_T = FALSE, cap_P = FALSE,
-       shape_T = "linear", shape_P = "linear", controls = unname(CONTROL_CHOICES),
+       shape_T = "linear", shape_P = "linear", controls = DEFAULT_CONTROLS, sample = "all",
        drop_outliers = TRUE, outlier_tail = DEFAULT_OUTLIERS)
 }
 # A preset: the defaults (of its GDP source) with the given inputs changed.
@@ -84,6 +84,45 @@ LITERATURE_PRESETS <- list(
                               inter_T = character(0), inter_P = c("clim", "agr"), income_form_T = "dollars",
                               income_form_P = "dollars", xi_T = 0, xi_P = 0, exposure_mode = "country"))
 )
+
+# The models of the hybrid-arms handout (handout_hybrid_arms.Rmd,
+# hybrid_arms_synthetic.R): PWT x ERA5, deviations from the 20-year trailing
+# mean with its fixed SD, every term x climate (trailing), standard income
+# terms, country and year effects with country linear trends; no oil exporters
+# or small states; conflict, collapse and war-year controls; no outliers
+# dropped. They need panels with the sample rules and the war years.
+hybrid_inputs <- function(...) {
+  base <- list(gdp = "PWT", climate = "ERA5", baseline = "20-year", style = "simple", moderators = "trailing",
+               dev_sd = "fixed", fe = "linear", effects = "both", inter_T = "clim", inter_P = "clim",
+               income_form_T = "standard", income_form_P = "standard", controls = c(DEFAULT_CONTROLS, "wars"),
+               sample = "no_oil_small", drop_outliers = FALSE, symmetric_T = FALSE, symmetric_P = FALSE)
+  x <- list(...)
+  for (k in names(x)) base[k] <- list(x[[k]])
+  do.call(preset_inputs, base)
+}
+HYBRID_PRESETS <- list(
+  list(name = "Hybrid arms: favourite (best mean AIC rank, 6 datasets)",
+       note = "T warm square, cold linear; P wet linear, dry square; both in SD units.",
+       inputs = hybrid_inputs(arm_pos_T = "sq", arm_neg_T = "lin", arm_pos_P = "lin", arm_neg_P = "sq",
+                              units_T = "SD", units_P = "SD")),
+  list(name = "Hybrid arms: synthetic 1 (T symmetric linear, P symmetric square)",
+       note = "T symmetric linear in C; P symmetric square in SD units.",
+       inputs = hybrid_inputs(arm_pos_T = "lin", arm_neg_T = "lin", arm_pos_P = "sq", arm_neg_P = "sq",
+                              symmetric_T = TRUE, symmetric_P = TRUE, units_T = "absolute", units_P = "SD")),
+  list(name = "Hybrid arms: synthetic 2 (hot square, dry square)",
+       note = "T warm square arm only; P dry square arm only; both in SD units.",
+       inputs = hybrid_inputs(arm_pos_T = "sq", arm_neg_T = "none", arm_pos_P = "none", arm_neg_P = "sq",
+                              units_T = "SD", units_P = "SD")),
+  list(name = "Hybrid arms: symmetric linear + square",
+       note = "T and P symmetric linear and square terms, in C and m (as Polonik et al. 2025, eq. 6).",
+       inputs = hybrid_inputs(arm_pos_T = "both", arm_neg_T = "both", arm_pos_P = "both", arm_neg_P = "both",
+                              symmetric_T = TRUE, symmetric_P = TRUE, units_T = "absolute", units_P = "absolute")),
+  list(name = "Hybrid arms: benchmark (symmetric linear)",
+       note = "T and P symmetric linear, in C and m.",
+       inputs = hybrid_inputs(arm_pos_T = "lin", arm_neg_T = "lin", arm_pos_P = "lin", arm_neg_P = "lin",
+                              symmetric_T = TRUE, symmetric_P = TRUE, units_T = "absolute", units_P = "absolute"))
+)
+LITERATURE_PRESETS <- c(LITERATURE_PRESETS, HYBRID_PRESETS)
 names(LITERATURE_PRESETS) <- vapply(LITERATURE_PRESETS, `[[`, "", "name")
 
 SNAPSHOTS_FILE <- normalizePath(file.path(APP_DIR, "..", "..", "results", "response_explorer", "snapshots.rds"),
@@ -113,7 +152,16 @@ snapshot_of <- function(choice, saved) {
 # to m; inputs m lacks are left as they are.
 apply_model_inputs <- function(session, m) {
   has <- function(k) k %in% names(m)
-  for (k in c("gdp", "climate", "outcome", "baseline", "form_T", "form_P", "fe", "quad_T", "quad_P",
+  # Snapshots and presets from before the arms had a form each: form_T /
+  # form_P (one form for both arms, ARM_FORM_SIDES) set both arms.
+  for (v in c("T", "P")) {
+    form <- m[[paste0("form_", v)]]
+    if (!is.null(form) && !is.null(ARM_FORM_SIDES[[form]])) {
+      m[[paste0("arm_pos_", v)]] <- ARM_FORM_SIDES[[form]][["pos"]]
+      m[[paste0("arm_neg_", v)]] <- ARM_FORM_SIDES[[form]][["neg"]]
+    }
+  }
+  for (k in c("gdp", "climate", "outcome", "baseline", "arm_pos_T", "arm_neg_T", "arm_pos_P", "arm_neg_P", "fe", "quad_T", "quad_P",
               "exposure_mode", "exp_hot_src", "exp_cold_src", "exposure_mode_P", "exp_wet_pct", "exp_wet_abs",
               "exp_dry_value")) {
     if (has(k) && !is.null(m[[k]])) updateSelectInput(session, k, selected = as.character(m[[k]]))
@@ -121,14 +169,14 @@ apply_model_inputs <- function(session, m) {
   for (k in c("moderators", "effects", "convergence", "style", "units_T", "units_P", "shape_T", "shape_P",
               "income_form_T", "income_form_P", "exposure_channels", "exp_hot_measure", "exp_cold_measure",
               "exposure_channels_P", "exp_wet_type", "exp_wet_measure", "exp_dry_measure", "weight", "spell_rule", "dev_sd",
-              "outlier_tail")) {
+              "outlier_tail", "sample")) {
     if (has(k) && !is.null(m[[k]])) updateRadioButtons(session, k, selected = m[[k]])
   }
-  for (k in c("symmetric_T", "symmetric_P", "cap_T", "cap_P", "use_lags", "share_trailing", "drop_outliers",
+  for (k in c("symmetric_T", "symmetric_P", "cap_T", "cap_P", "use_lags", "use_leads", "share_trailing", "drop_outliers",
               "convergence_iv")) {
     if (has(k)) updateCheckboxInput(session, k, value = isTRUE(m[[k]]))
   }
-  for (k in c("lags", "exp_hot_value", "exp_cold_value", "low_threshold")) {
+  for (k in c("lags", "leads", "exp_hot_value", "exp_cold_value", "low_threshold")) {
     if (has(k) && is.finite(m[[k]] %||% NA)) updateNumericInput(session, k, value = m[[k]])
   }
   for (k in c("xi_T", "xi_P")) if (has(k) && is.finite(m[[k]] %||% NA)) updateSliderInput(session, k, value = m[[k]])

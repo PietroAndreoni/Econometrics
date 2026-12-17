@@ -75,6 +75,41 @@ SYMMETRIC_SUFFIXES <- list("Linear arms" = "_sym", "Quadratic arms" = "_sym2",
 arm_suffixes <- function(form, symmetric = FALSE) {
   if (isTRUE(symmetric)) SYMMETRIC_SUFFIXES[[form]] else ARM_SUFFIXES[[form]]
 }
+# Each arm on its own (2026-12-17): the warm / wet arm (+) and the cold / dry
+# arm (-) of a variable each none, linear, square, or linear + square. The
+# same form on both sides keeps the names above; the others are named
+# "+ <form> / - <form>", e.g. "+ square / - linear" (warm square, cold linear)
+# or "+ square / - none" (the warm arm only). Not both none.
+ARM_SIDE_CHOICES <- c("None" = "none", "Linear" = "lin", "Square" = "sq", "Linear + square" = "both")
+ARM_SIDE_SUFFIX <- list(none = character(0), lin = "", sq = "2", both = c("", "2"))
+ARM_SIDE_WORDS <- c(none = "none", lin = "linear", sq = "square", both = "linear + square")
+SAME_SIDES_FORM <- c(lin = "Linear arms", sq = "Quadratic arms", both = "Linear + quadratic arms")
+arm_form <- function(pos, neg) {
+  if (pos == neg && pos != "none") return(SAME_SIDES_FORM[[pos]])
+  paste0("+ ", ARM_SIDE_WORDS[[pos]], " / - ", ARM_SIDE_WORDS[[neg]])
+}
+# The sides of each form: c(pos, neg).
+ARM_FORM_SIDES <- list()
+for (pos in names(ARM_SIDE_SUFFIX)) for (neg in names(ARM_SIDE_SUFFIX)) {
+  if (pos == "none" && neg == "none") next
+  form_name <- arm_form(pos, neg)
+  ARM_FORM_SIDES[[form_name]] <- c(pos = pos, neg = neg)
+  if (is.null(ARM_SUFFIXES[[form_name]])) {
+    # (paste0 of a zero-length suffix would give "_pos": none has no term)
+    side_terms <- function(side, s) if (length(s)) paste0(side, s) else character(0)
+    ARM_SUFFIXES[[form_name]] <- c(side_terms("_pos", ARM_SIDE_SUFFIX[[pos]]), side_terms("_neg", ARM_SIDE_SUFFIX[[neg]]))
+  }
+}
+rm(pos, neg, form_name, side_terms)
+arm_sides <- function(form) ARM_FORM_SIDES[[form]] %||% c(pos = "lin", neg = "lin")
+# The form of symmetric terms of a form (x, x² or both): its own with the same
+# form on both sides, otherwise the warm / wet arm's (the cold / dry one's when
+# the warm / wet arm is none).
+symmetric_form <- function(form) {
+  if (form %in% names(SYMMETRIC_SUFFIXES)) return(form)
+  s <- arm_sides(form)
+  SAME_SIDES_FORM[[if (s[["pos"]] != "none") s[["pos"]] else s[["neg"]]]]
+}
 # Whether a baseline window is a trailing one (its mean moves with the years).
 trailing_window <- function(window) grepl("^lag_", window)
 # The SD of the level ("level": T or P itself) is the country's horizon SD.
@@ -203,9 +238,34 @@ XI_RANGE <- c(0, 2)
 # and the growth outliers dropped: the non-weather ones of the 1% or 5% tails
 # of the change of growth from the year before (reversals, r1 and r5; r5 is
 # the notebook's) or of growth itself (levels, 1 and 5), or none.
+# The war years (2026-12-17; panels built since, panels$control_sets$wars): a
+# dummy for each year of the Iran-Iraq war (IRN, IRQ 1980-88), the Gulf war
+# (KWT, IRQ 1990-91) and the Lebanese civil war (LBN 1975-90), as the collapse
+# years (functions/transition_collapse.R). Not among the default controls.
 CONTROL_CHOICES <- c("Conflict (minor, war)" = "conflict", "Post-Soviet collapse years" = "soviet",
-                     "Post-Yugoslav collapse years" = "yugoslav")
-CONTROL_SHORT <- c(conflict = "conflict", soviet = "Soviet collapse", yugoslav = "Yugoslav collapse")
+                     "Post-Yugoslav collapse years" = "yugoslav",
+                     "War years (Iran-Iraq, Gulf, Lebanon)" = "wars")
+CONTROL_SHORT <- c(conflict = "conflict", soviet = "Soviet collapse", yugoslav = "Yugoslav collapse",
+                   wars = "war years")
+DEFAULT_CONTROLS <- c("conflict", "soviet", "yugoslav")
+# The controls a build of the panels has (older builds: no war years).
+available_controls <- function(panels) CONTROL_CHOICES[CONTROL_CHOICES %in% names(panels$control_sets)]
+# The sample (2026-12-17; panels$sample_rules, from panels built since): all
+# countries, or without the oil exporters (mean WDI oil rents above 10% of GDP
+# from 1970) and / or the small states (mean population below 1 million from
+# 1970: PWT, WDI for the countries PWT lacks). The excluded countries leave
+# the estimation only: they are still projected with the coefficients.
+SAMPLE_CHOICES <- c("All countries" = "all", "No oil exporters" = "no_oil", "No small states" = "no_small",
+                    "No oil exporters, no small states" = "no_oil_small")
+SAMPLE_SHORT <- c(no_oil = "no oil exporters", no_small = "no small states",
+                  no_oil_small = "no oil exporters or small states")
+sample_excluded <- function(sample, panels) {
+  if (identical(sample, "all")) return(character(0))
+  rules <- panels$sample_rules
+  if (is.null(rules)) stop("The panels have no sample rules: rebuild them with build_models.R.")
+  sort(unique(c(if (sample %in% c("no_oil", "no_oil_small")) rules$oil,
+                if (sample %in% c("no_small", "no_oil_small")) rules$small)))
+}
 OUTLIER_CHOICES <- c("Growth reversals, 5% tails" = "r5", "Growth reversals, 1% tails" = "r1",
                      "Growth levels, 5% tails" = "5", "Growth levels, 1% tails" = "1")
 DEFAULT_OUTLIERS <- "r5"
@@ -285,6 +345,10 @@ added_terms_p <- function(larger, smaller) {
 # moderators, share_trailing, outcome), completed:
 # the trailing share only with WB GDP and trailing moderators; the PWT outcomes
 # and the capital interaction only with PWT GDP.
+# The most leads of the placebo (each costs the panel's last year).
+MAX_LEADS <- 5L
+# Whether a term (or level) is a lead: a part ending in .f<k>.
+is_lead <- function(x) grepl("\\.f[0-9]+(:|$)", x)
 model_options <- function(o) {
   o$outcome <- o$outcome %||% "log"
   o$fe <- o$fe %||% "quadratic"
@@ -314,14 +378,20 @@ model_options <- function(o) {
   # The lags of the regressors (0: none; at most panels$max_lags, in
   # explorer_model()).
   o$lags <- max(0L, as.integer(o$lags %||% 0L))
+  # The leads of the regressors (a placebo; 0: none, at most MAX_LEADS): each
+  # deviation term also at t+1, ..., t+leads, as the model defines it.
+  o$leads <- min(max(0L, as.integer(o$leads %||% 0L)), MAX_LEADS)
   o$moderators <- o$moderators %||% "fixed"
   # Held through local spells (MODERATOR_CHOICES): their rule, SPELL_RULES.
   o$spell_rule <- if (o$moderators == "spells") o$spell_rule %||% "sigma"
   o$share_trailing <- isTRUE(o$share_trailing) && o$moderators != "fixed" && identical(o$gdp, "WB")
   # Controls (in CONTROL_CHOICES' order) and outliers dropped ("none" or one of
   # OUTLIER_CHOICES).
-  o$controls <- intersect(CONTROL_CHOICES, o$controls %||% CONTROL_CHOICES)
+  o$controls <- intersect(CONTROL_CHOICES, o$controls %||% DEFAULT_CONTROLS)
   o$outliers <- o$outliers %||% DEFAULT_OUTLIERS
+  # The countries of the estimation (SAMPLE_CHOICES).
+  o$sample <- o$sample %||% "all"
+  stopifnot(o$sample %in% SAMPLE_CHOICES)
   if (!is.null(o$gdp) && o$gdp != "PWT") {
     if (o$outcome %in% PWT_OUTCOMES) o$outcome <- "log"
     if (!is.null(o$inter)) o$inter <- lapply(o$inter, function(z) setdiff(z, PWT_MODIFIERS))
@@ -334,6 +404,8 @@ model_options <- function(o) {
   per_variable <- per_variable_option
   # The arms of T and of P (a single value: both).
   o$form <- per_variable(o$form, "Linear arms")
+  # Symmetric terms have one form for both sides (symmetric_form()).
+  for (v in c("TM", "RR")) if (o$symmetric[[v]]) o$form[[v]] <- symmetric_form(o$form[[v]])
   form <- per_variable(o$income_form, "standard")
   xi <- pmin(pmax(as.numeric(per_variable(o$xi, 0)), XI_RANGE[1]), XI_RANGE[2])
   names(xi) <- c("TM", "RR")
@@ -383,22 +455,28 @@ model_key <- function(o, panels) {
         sprintf("income T: %s %g, P: %s %g", o$income_form[["TM"]], o$xi[["TM"]], o$income_form[["RR"]], o$xi[["RR"]]),
         paste0("controls: ", if (length(o$controls)) paste(o$controls, collapse = "+") else "none"),
         paste0("outliers dropped: ", o$outliers),
+        if (o$sample != "all") paste0("sample: ", o$sample),
         if (!is.null(o$low_threshold)) paste0("low income below ", format(o$low_threshold)),
         if (o$lags > 0) paste0("lags: ", o$lags),
+        if (o$leads > 0) paste0("leads (placebo): ", o$leads),
         if (o$diff) "first differences", if (o$both) "unit and first differences",
         if (o$effects != "both") paste0("effects: ", o$effects),
         if (o$convergence != "none") paste0("convergence: ", o$convergence, if (o$convergence_iv) " (IV)"),
         if (any(o$quad != "none")) paste0("quadratic control T: ", o$quad[["TM"]], ", P: ", o$quad[["RR"]]),
         if (exposure_on(o$exposure)) exposure_key(o$exposure), sep = " | ")
 }
-# The short label of the controls and outliers of a model (NULL: the
-# notebook's, all controls and the 5% reversal outliers dropped).
-sample_label <- function(controls, outliers) {
-  dropped <- setdiff(CONTROL_CHOICES, controls)
+# The short label of the controls, outliers and sample of a model (NULL: the
+# notebook's, the default controls, the 5% reversal outliers dropped and all
+# countries).
+sample_label <- function(controls, outliers, sample = "all") {
+  dropped <- setdiff(DEFAULT_CONTROLS, controls)
+  added <- setdiff(controls, DEFAULT_CONTROLS)
   out <- c(if (!length(controls)) "no controls"
            else if (length(dropped)) paste("no", paste(CONTROL_SHORT[dropped], collapse = ", "), "controls"),
+           if (length(added)) paste("+", paste(CONTROL_SHORT[added], collapse = ", "), "controls"),
            if (outliers == "none") "outliers kept"
-           else if (outliers != DEFAULT_OUTLIERS) paste0("outliers of ", outlier_rule_words(outliers), " dropped"))
+           else if (outliers != DEFAULT_OUTLIERS) paste0("outliers of ", outlier_rule_words(outliers), " dropped"),
+           if (!identical(sample, "all")) SAMPLE_SHORT[[sample]])
   if (length(out)) paste(out, collapse = " · ")
 }
 
@@ -423,9 +501,20 @@ safe_term <- function(x) gsub(":", "_X_", x, fixed = TRUE)
 term_name <- function(x) gsub("_X_", ":", x, fixed = TRUE)
 joint_tests <- function(m, inter, xi = c(TM = 0, RR = 0)) {
   terms <- term_name(grep("^dev", names(stats::coef(m)), value = TRUE))
+  # The leads (a placebo) are tested on their own; the other sets leave them out.
+  leads <- terms[is_lead(terms)]
+  terms <- terms[!is_lead(terms)]
   sets <- list()
   for (v in c("TM", "RR")) {
     short <- if (v == "TM") "T" else "P"
+    own_leads <- leads[substr(leads, 4, 5) == v]
+    if (length(own_leads)) {
+      sets[[paste0(short, ": leads (placebo; zero: no effect of future deviations)")]] <- own_leads
+      lead_k <- as.integer(sub(".*\\.f", "", sub(":.*", "", own_leads)))
+      if (length(unique(lead_k)) > 1) {
+        for (k in sort(unique(lead_k))) sets[[sprintf("%s: lead %d (placebo)", short, k)]] <- own_leads[lead_k == k]
+      }
+    }
     own <- terms[substr(terms, 4, 5) == v]
     if (!length(own)) next
     sets[[paste0(short, ": all terms")]] <- own
@@ -481,6 +570,7 @@ joint_tests <- function(m, inter, xi = c(TM = 0, RR = 0)) {
     sets[["T and P: squared arms (zero: linear arms suffice)"]] <- terms[squared]
     sets[["T and P: linear arms (zero: quadratic arms suffice)"]] <- terms[!squared]
   }
+  if (length(unique(substr(leads, 4, 5))) > 1) sets[["T and P: all leads (placebo)"]] <- leads
   sets <- Filter(length, sets)
   do.call(rbind, lapply(names(sets), function(k) {
     w <- fixest::wald(m, keep = paste0("^", safe_term(sets[[k]]), "$"), print = FALSE)
@@ -501,6 +591,7 @@ model_rows <- function(o, panels) {
     d <- d[is.finite(d$conv_iv), ]
   }
   if (o$outliers != "none") d <- d[!d[[paste0("outlier_", o$outliers)]], ]
+  if (!identical(o$sample %||% "all", "all")) d <- d[!d$GID_0 %in% sample_excluded(o$sample, panels), ]
   if (o$moderators != "fixed") d <- d[is.finite(d$inc_trailing), ]
   if (o$share_trailing) d <- d[is.finite(d$agr_trailing), ]
   if (o$outcome != "log") d <- d[is.finite(d[[panels$outcome_columns[[o$outcome]]]]), ]
@@ -517,6 +608,10 @@ explorer_model <- function(o, panels) {
   if (!is.null(o$low_threshold) && !is.finite(o$low_threshold)) o$low_threshold <- low_income_thresholds(panels)[[o$gdp]]
   key <- model_key(o, panels)
   if (!is.null(model_cache[[key]])) return(model_cache[[key]])
+  missing_controls <- setdiff(o$controls, names(panels$control_sets))
+  if (length(missing_controls)) {
+    stop("The panels have no ", paste(missing_controls, collapse = ", "), " controls: rebuild them with build_models.R.")
+  }
   panel <- panels$panels[[paste(o$gdp, o$climate, o$weight, sep = " | ")]]
   window <- panels$baselines[[o$baseline]]
   trailing <- o$moderators != "fixed"
@@ -672,9 +767,12 @@ explorer_model <- function(o, panels) {
   # characteristics of that year, from the panel's rows (the outliers too) and
   # the years before the start (panels$history); the rows of the model are
   # those with all of them.
+  # With leads (a placebo): the same terms at t+1, ..., t+leads, from the
+  # panel's rows of those years (the outliers too); the rows of the model are
+  # those with all of them (the panel's last `leads` years drop out).
   o$lags <- min(o$lags, panels$max_lags %||% 0L)
   pool <- NULL
-  if (o$lags > 0) {
+  if (o$lags > 0 || o$leads > 0) {
     unit_level <- panel$rows[!duplicated(panel$rows$GID_1), c("GID_1", "inc_level", "agr_level", "kap_level")]
     history <- panel$history
     history[c("inc_level", "agr_level", "kap_level")] <- unit_level[match(history$GID_1, unit_level$GID_1), -1]
@@ -699,6 +797,7 @@ explorer_model <- function(o, panels) {
     pool_key <- paste(pool$GID_1, pool$year)
     keep <- rep(TRUE, nrow(d))
     for (k in seq_len(o$lags)) keep <- keep & pool_ok[match(paste(d$GID_1, d$year - k), pool_key)] %in% TRUE
+    for (k in seq_len(o$leads)) keep <- keep & pool_ok[match(paste(d$GID_1, d$year + k), pool_key)] %in% TRUE
     d <- d[keep, ]
   }
 
@@ -764,8 +863,9 @@ explorer_model <- function(o, panels) {
     x
   }
   d <- with_splines_of(d)
-  # The lagged columns <column>.l<k>, from the pool's year t-k.
-  if (o$lags > 0) {
+  # The lagged columns <column>.l<k>, from the pool's year t-k, and the leads
+  # <column>.f<k>, from its year t+k.
+  if (o$lags > 0 || o$leads > 0) {
     pool <- with_splines_of(with_moderators(pool))
     lag_columns <- c(grep("^dev(TM|RR)_", names(d), value = TRUE),
                      intersect(c(spline_columns, grep("_nl[0-9]+$", names(d), value = TRUE)), names(pool)),
@@ -773,6 +873,10 @@ explorer_model <- function(o, panels) {
     for (k in seq_len(o$lags)) {
       at <- match(paste(d$GID_1, d$year - k), pool_key)
       for (z in lag_columns) d[[paste0(z, ".l", k)]] <- pool[[z]][at]
+    }
+    for (k in seq_len(o$leads)) {
+      at <- match(paste(d$GID_1, d$year + k), pool_key)
+      for (z in lag_columns) d[[paste0(z, ".f", k)]] <- pool[[z]][at]
     }
   }
 
@@ -824,6 +928,8 @@ explorer_model <- function(o, panels) {
   lag_of <- function(x, k) {
     vapply(strsplit(x, ":", fixed = TRUE), function(p) paste(paste0(p, ".l", k), collapse = ":"), "")
   }
+  # A term at lead k (from its lag-k name): each part ends in .f<k>.
+  sub_lag <- function(x, k) gsub(paste0("\\.l", k, "(:|$)"), paste0(".f", k, "\\1"), x)
   # The level terms have spline terms when any variable has spline interactions.
   varying_levels <- function(shape) c(with_splines(varying, if (any_splines(shape)) "splines" else "linear"), varying_idol)
   levels_of <- function(shape) c(varying_levels(shape), with_splines(constant, if (any_splines(shape)) "splines" else "linear"), constant_idol)
@@ -842,7 +948,11 @@ explorer_model <- function(o, panels) {
     }))
     levels <- varying_levels(shape)
     lagged <- unlist(lapply(seq_len(o$lags), function(k) c(lag_of(deviation, k), if (length(levels)) paste0(levels, ".l", k))))
-    c(deviation, levels_of(shape), lagged, if (o$convergence != "none" && !o$convergence_iv) "conv_gdp", quad_terms,
+    # The leads (a placebo): the same terms, and time-varying levels, at t+k.
+    led <- unlist(lapply(seq_len(o$leads), function(k) {
+      c(sub_lag(lag_of(deviation, k), k), if (length(levels)) paste0(levels, ".f", k))
+    }))
+    c(deviation, levels_of(shape), lagged, led, if (o$convergence != "none" && !o$convergence_iv) "conv_gdp", quad_terms,
       unlist(panels$control_sets[o$controls], use.names = FALSE))
   }
   # Each deviation term enters as a column of its own (the product of its
@@ -889,11 +999,15 @@ explorer_model <- function(o, panels) {
   # The first stage of the instrumented convergence control: its clustered
   # Wald (F) statistic.
   first_stage <- if (o$convergence_iv) fixest::fitstat(m, "ivwald1")[[1]]
+  # The deviation terms of the responses and projections (not the leads).
   keep <- grep("^dev", rownames(ct), value = TRUE)
+  keep <- keep[!is_lead(keep)]
   lagged_levels <- varying_levels(o$shape)
   level_terms <- intersect(c(levels_of(o$shape), unlist(lapply(seq_len(o$lags), function(k) {
     if (length(lagged_levels)) paste0(lagged_levels, ".l", k)
   }))), rownames(ct))
+  # The leads (a placebo): their deviation terms and level terms.
+  lead_terms <- rownames(ct)[is_lead(rownames(ct))]
   coefs <- stats::setNames(stats::coef(m), term_name(names(stats::coef(m))))
   V <- stats::vcov(m)
   dimnames(V) <- list(term_name(rownames(V)), term_name(colnames(V)))
@@ -903,6 +1017,13 @@ explorer_model <- function(o, panels) {
     key = key, gdp = o$gdp, climate = o$climate, weight = o$weight, units = o$units,
     baseline = o$baseline, window = window, diff = o$diff, both = o$both, dev_fe = dev_fe,
     form = o$form, symmetric = o$symmetric, lags = o$lags,
+    # The leads (a placebo; not in the responses and projections) and their
+    # coefficients (NULL: none).
+    leads = o$leads,
+    lead_coef = if (length(lead_terms)) {
+      data.frame(term = lead_terms, estimate = ct[lead_terms, 1], se = ct[lead_terms, 2], p = ct[lead_terms, 4],
+                 row.names = NULL)
+    },
     inter = o$inter, shape = o$shape,
     # The coefficients g and h of the NRK filter of T and P (its baseline only).
     filter = if (window == "nrk") panels$filters[[paste(o$gdp, o$climate, o$weight, sep = " | ")]],
@@ -926,6 +1047,7 @@ explorer_model <- function(o, panels) {
     # of the effects with its feedback, R/response.R).
     convergence_cov = if (o$convergence != "none" && "conv_gdp" %in% rownames(V)) V["conv_gdp", c(keep, "conv_gdp")],
     outcome = o$outcome, income_form = o$income_form, xi = o$xi, controls = o$controls, outliers = o$outliers,
+    sample = o$sample,
     # The exposure of the T terms and its table of slopes (NULL: none).
     exposure = o$exposure, exposure_table = exposure_tab,
     coef = coefs[keep], vcov = V[keep, keep, drop = FALSE],

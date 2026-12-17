@@ -285,13 +285,15 @@ GRID <- "#e6e5e1"
 SURFACE <- "#fcfcfb"
 FORM_SHORT <- c("Linear arms" = "linear arms", "Quadratic arms" = "quadratic arms",
                 "Linear + quadratic arms" = "linear + quadratic arms")
+# Arms of different forms: "arms + square / - linear".
+form_short <- function(form) if (form %in% names(FORM_SHORT)) FORM_SHORT[[form]] else paste("arms", form)
 # The arms of variable v ("TM", "RR") of a model (one form: both).
 form_of <- function(m, v) if (length(m$form) == 1) m$form else m$form[[v]]
 # The short label of the arms of T and P (one when they are the same).
 form_label <- function(form, symmetric = FALSE) {
   form <- c(TM = unname(form[[1]]), RR = unname(form[[length(form)]]))
   symmetric <- c(TM = isTRUE(of_variable(symmetric, "TM")), RR = isTRUE(of_variable(symmetric, "RR")))
-  one <- function(v) paste0(FORM_SHORT[[form[[v]]]], if (symmetric[[v]]) " (symmetric)")
+  one <- function(v) paste0(form_short(form[[v]]), if (symmetric[[v]]) " (symmetric)")
   if (form[["TM"]] == form[["RR"]] && symmetric[["TM"]] == symmetric[["RR"]]) one("TM")
   else paste0("T ", one("TM"), ", P ", one("RR"))
 }
@@ -356,6 +358,9 @@ characteristic_label <- function(z) {
 term_label <- function(term) {
   lag <- if (grepl("\\.l[0-9]+$", term)) sub(".*\\.l", "", term)
   term <- gsub("\\.l[0-9]+", "", term)
+  # The leads (a placebo): "Placebo: ..., lead k".
+  lead <- if (grepl("\\.f[0-9]+$", term)) sub(".*\\.f", "", term)
+  term <- gsub("\\.f[0-9]+", "", term)
   label <- if (startsWith(term, "convergence:")) {
     paste("Convergence:", CONVERGENCE_SHORT[[sub("^convergence:", "", term)]])
   } else if (startsWith(term, "quad:")) {
@@ -387,6 +392,7 @@ term_label <- function(term) {
     if (scaled) out <- paste0(out, " × (Ybar / Y)^(1 - xi_", if (startsWith(arm, "TM")) "T" else "P", ")")
     out
   }
+  if (!is.null(lead)) return(paste0("Placebo: ", label, ", lead ", lead))
   if (is.null(lag)) label else paste0(label, ", lag ", lag)
 }
 
@@ -429,12 +435,14 @@ spec_equation <- function(m) {
   lags <- m$lags %||% 0L
   # With style "both", the coefficients of the first-difference terms (`d`)
   # wear a breve.
-  inner_of <- function(v, tilde, sq = FALSE, d = FALSE) {
+  # `arm`: the arm's superscript, "a" (the sum over both arms) or "+" / "-"
+  # (arms of different forms, written one by one).
+  inner_of <- function(v, tilde, sq = FALSE, d = FALSE, arm = "a") {
     t <- function(s) {
       if (d) s <- paste0("\\breve{", s, "}")
       paste0(if (lags > 0) "{}^{k}", if (tilde) paste0("\\tilde{", s, "}") else s)
     }
-    a <- if (symmetric_of(v)) (if (sq) "2" else "") else if (sq) "a,2" else "a"
+    a <- if (symmetric_of(v)) (if (sq) "2" else "") else if (sq) paste0(arm, ",2") else arm
     sup <- if (nzchar(a)) paste0("^{", a, "}") else ""
     paste0(t("\\beta"), sup, "_{", v, "}", paste0(vapply(m$inter[[if (v == "T") "TM" else "RR"]], function(z) {
       if (splines_of(v)) paste0(" + ", t("g"), sup, "_{", v, ",", letter[[z]], "}\\!\\left(", z_of(v, z), "\\right)")
@@ -454,18 +462,27 @@ spec_equation <- function(m) {
     ratio <- ratio_of(column)
     powers <- powers_of(column)
     delta <- if (d) "\\Delta " else ""
-    one <- function(power) {
-      sq <- length(powers) > 1 && power != ""
+    one <- function(power, arm = "a", n_powers = length(powers)) {
+      sq <- n_powers > 1 && power != ""
       inner <- switch(forms$form[[column]],
-                      standard = paste0("\\Big(", inner_of(v, FALSE, sq, d), "\\Big)"),
-                      dollars = paste0("\\Big(", inner_of(v, TRUE, sq, d), "\\Big) ", ratio),
-                      both = paste0("\\Big[\\Big(", inner_of(v, FALSE, sq, d), "\\Big) + \\Big(", inner_of(v, TRUE, sq, d),
-                                    "\\Big) ", ratio, "\\Big]"))
+                      standard = paste0("\\Big(", inner_of(v, FALSE, sq, d, arm), "\\Big)"),
+                      dollars = paste0("\\Big(", inner_of(v, TRUE, sq, d, arm), "\\Big) ", ratio),
+                      both = paste0("\\Big[\\Big(", inner_of(v, FALSE, sq, d, arm), "\\Big) + \\Big(",
+                                    inner_of(v, TRUE, sq, d, arm), "\\Big) ", ratio, "\\Big]"))
       paste0(inner, if (symmetric_of(v)) paste0(" \\, ", delta, "x_{", v, ",it}")
-             else paste0(" \\big(D^{a}_{", delta, v, ",it}\\big)"), power)
+             else paste0(" \\big(D^{", arm, "}_{", delta, v, ",it}\\big)"), power)
     }
     terms <- vapply(powers, one, "")
-    out <- if (symmetric_of(v)) paste(terms, collapse = " + ") else {
+    # Arms of different forms (or one arm only): each arm written on its own.
+    sides <- arm_sides(form_of(m, column))
+    mixed <- !symmetric_of(v) && sides[["pos"]] != sides[["neg"]]
+    side_powers <- list(none = character(0), lin = "", sq = "^{2}", both = c("", "^{2}"))
+    out <- if (mixed) {
+      paste(unlist(lapply(c("+", "-"), function(a) {
+        p <- side_powers[[sides[[if (a == "+") "pos" else "neg"]]]]
+        vapply(p, one, "", arm = a, n_powers = length(p))
+      })), collapse = " + ")
+    } else if (symmetric_of(v)) paste(terms, collapse = " + ") else {
       paste0("\\sum_{a \\in \\{+,-\\}} ",
              if (length(terms) > 1) paste0("\\Big\\{", paste(terms, collapse = " + "), "\\Big\\}") else terms)
     }
@@ -491,6 +508,11 @@ spec_equation <- function(m) {
   level_term <- function(z, k_of) {
     if (startsWith(z, "idol_")) {
       return(paste0(" + ", k_of, "\\phi_{r,", if (z == "idol_TM") "T" else "P", "}\\, ", ratio_of(sub("^idol_", "", z))))
+    }
+    # The inverse of the trailing SD of the deviations (a control; never splined).
+    if (startsWith(z, "sdlev_")) {
+      v <- if (z == "sdlev_TM") "T" else "P"
+      return(paste0(" + ", k_of, "\\phi_{\\sigma,", v, "}\\, \\sigma_{", v, ",it}^{-1}"))
     }
     if (grepl("^(clim|lag|cur)_", z)) {
       kind <- sub("_.*", "", z)
@@ -530,6 +552,8 @@ spec_equation <- function(m) {
            sprintf(" + \\theta_{%s,1} Z_{%s,it} + \\theta_{%s,2} Z_{%s,it}^{2}", s, s, s, s)
          }, ""), collapse = ""),
          if (length(m$controls %||% CONTROL_CHOICES)) " + \\kappa' C_{it}",
+         if ((m$leads %||% 0L) > 0) paste0(" \\\\ & + \\sum_{k=1}^{", m$leads,
+                                           "} \\pi^{k\\prime} \\big[\\text{the deviation terms at } t+k\\big]"),
          " + ", fe, " + \\varepsilon_{it}",
          " \\end{aligned}")
 }
@@ -599,8 +623,17 @@ spec_definitions <- function(m) {
       "GDP per worker."))
   # How the terms of T and P enter: one phrase when they are the same,
   # otherwise one for each, e.g. "; T: entering linearly; P: entering squared".
+  # Arms of different forms: each arm's ("the + arm entering squared, the -
+  # arm linearly", "the - arm absent").
+  side_phrase <- c(none = "absent", lin = "entering linearly", sq = "entering squared",
+                   both = "entering linearly and squared")
   per_form <- function(phrases) {
-    p <- vapply(c("TM", "RR"), function(v) phrases[[form_of(m, v)]], "")
+    p <- vapply(c("TM", "RR"), function(v) {
+      form <- form_of(m, v)
+      if (form %in% names(phrases)) return(phrases[[form]])
+      s <- arm_sides(form)
+      sprintf(", the \\(+\\) arm %s and the \\(-\\) arm %s", side_phrase[[s[["pos"]]]], side_phrase[[s[["neg"]]]])
+    }, "")
     if (p[["TM"]] == p[["RR"]]) p[["TM"]] else paste0("; T", sub("^[,:]", ":", p[["TM"]]), "; P", sub("^[,:]", ":", p[["RR"]]))
   }
   powers_text <- per_form(c("Linear arms" = ", entering linearly", "Quadratic arms" = ", entering squared",
@@ -754,6 +787,15 @@ spec_definitions <- function(m) {
       "sums the effects of the deviations of that year and the %d before."),
       m$lags, start - 10L, m$lags, m$lags))
   }
+  if ((m$leads %||% 0L) > 0) {
+    out <- c(out, sprintf(paste0(
+      "Placebo: every deviation term also enters at \\(t+k\\), \\(k = 1, \\dots, %d\\), as the setting defines it ",
+      "(baseline, units, style, arms, and the interactions with the characteristics of year \\(t+k\\); the ",
+      "time-varying characteristics with their level terms at \\(t+k\\)), with coefficients of its own ",
+      "\\(\\pi^{k}\\). Under the identifying assumption they are zero (joint tests in the table); the rows end %d ",
+      "year%s before the panel's last. The leads are not in the responses or projections."),
+      m$leads, m$leads, if (m$leads > 1) "s" else ""))
+  }
   if (any_splines(m$shape)) {
     out <- c(out, paste0("Splines:\\(g(z) = \\gamma z + \\sum_{j=1}^{2} \\gamma_j [r_j(z) - r_j(0)]\\), ",
                          "restricted cubic spline with knots at the 5, 35, 65 and 95th percentiles of the ",
@@ -763,7 +805,11 @@ spec_definitions <- function(m) {
     out <- c(out, paste0("Level terms (\\(\\phi\\)", if (any_splines(m$shape)) ", \\(h\\)", "): the ",
                          if (no_unit) "characteristics" else "time-varying characteristics",
                          " that enter an interaction also enter on their own",
-                         if (no_unit) " (without country effects the constant ones too, unlagged)", "."))
+                         if (no_unit) " (without country effects the constant ones too, unlagged)",
+                         if (any(grepl("^sdlev_", m$levels$term))) {
+                           paste0("; with deviations over the trailing SD, \\(\\sigma_{v,it}^{-1}\\) (the inverse of the ",
+                                  "trailing SD) is a control")
+                         }, "."))
   }
   if (!identical(m$convergence %||% "none", "none")) {
     growth <- m$convergence %in% c("growth1", "growth2")
@@ -862,15 +908,25 @@ spec_definitions <- function(m) {
            year = "\\(\\lambda_t\\): year effects; no country effects or trends"),
     if (!no_unit) switch(m$fe, unit = "", linear = "; \\(\\delta_i t\\): country linear trends",
                          quadratic = "; \\(\\delta_i t + \\eta_i t^{2}\\): country linear and quadratic trends"),
-    if (!no_unit && m$fe != "unit") " (\\(t\\) = year - 1990)", control_text(m$controls %||% CONTROL_CHOICES),
-    "; \\(\\varepsilon_{it}\\) clustered by country. Sample: ", outlier_text(m$outliers %||% DEFAULT_OUTLIERS, m$gdp), "."))
+    if (!no_unit && m$fe != "unit") " (\\(t\\) = year - 1990)", control_text(m$controls %||% DEFAULT_CONTROLS),
+    "; \\(\\varepsilon_{it}\\) clustered by country. Sample: ", outlier_text(m$outliers %||% DEFAULT_OUTLIERS, m$gdp),
+    sample_text(m$sample), "."))
 }
 # The controls and the outliers of a model, in words.
 control_text <- function(controls) {
   parts <- c(conflict = "conflict (minor, war)", soviet = "post-Soviet collapse years",
-             yugoslav = "post-Yugoslav collapse years")[controls]
+             yugoslav = "post-Yugoslav collapse years", wars = "war years (Iran-Iraq, Gulf, Lebanon)")[controls]
   if (!length(parts)) return("; no controls")
   paste0("; \\(C_{it}\\): ", paste(parts, collapse = ", "), " dummies")
+}
+# The countries left out of the estimation ("" with all of them).
+sample_text <- function(sample) {
+  if (is.null(sample) || identical(sample, "all")) return("")
+  rules <- EXPLORER$sample_rules
+  oil <- sprintf("oil exporters (mean oil rents above %g%% of GDP from 1970)", rules$oil_rents_share)
+  small <- sprintf("small states (mean population below %g million from 1970)", rules$small_pop_million)
+  paste0("; without the ", switch(sample, no_oil = oil, no_small = small, no_oil_small = paste(oil, "and", small)),
+         " (still projected)")
 }
 outlier_text <- function(outliers, gdp = NULL) {
   if (outliers == "none") return("every growth outlier kept")
@@ -947,6 +1003,14 @@ common_ui <- function(ns) {
       numericInput(ns("lags"), sprintf("Number of lags L (1-%d)", EXPLORER$max_lags %||% 20), 5,
                    min = 1, max = EXPLORER$max_lags %||% 20, step = 1)
     ),
+    checkboxInput(ns("use_leads"), paste("Placebo: every deviation term (as specified) also at t+1, ..., t+F, each",
+                                         "interacted with the characteristics of its own year; not in the responses"),
+                  value = FALSE),
+    conditionalPanel(
+      "input.use_leads", ns = ns,
+      numericInput(ns("leads"), sprintf("Number of leads F (1-%d; the panel's last F years drop out)", MAX_LEADS), 1,
+                   min = 1, max = MAX_LEADS, step = 1)
+    ),
     radioButtons(ns("effects"), "Fixed effects", EFFECTS_CHOICES, selected = "both"),
     conditionalPanel(
       "input.effects != 'year'", ns = ns,
@@ -961,7 +1025,15 @@ common_ui <- function(ns) {
                                                 "year's log GDP: log GDP two years before, as Harding et al. 2025)"),
                     value = FALSE)
     ),
-    checkboxGroupInput(ns("controls"), "Controls", CONTROL_CHOICES, selected = CONTROL_CHOICES, inline = TRUE),
+    checkboxGroupInput(ns("controls"), "Controls", available_controls(EXPLORER), selected = DEFAULT_CONTROLS, inline = TRUE),
+    # The sample rules come with the panels (build_models.R since 2026-12-17).
+    if (!is.null(EXPLORER$sample_rules)) {
+      radioButtons(ns("sample"), sprintf(paste("Countries in the estimation (oil exporters: mean oil rents above %g%% of",
+                                               "GDP from 1970; small states: mean population below %g million from",
+                                               "1970). The excluded countries are still projected."),
+                                         EXPLORER$sample_rules$oil_rents_share, EXPLORER$sample_rules$small_pop_million),
+                   SAMPLE_CHOICES, selected = "all")
+    },
     checkboxInput(ns("drop_outliers"), paste("Drop the growth outliers whose cause is not weather (annotated",
                                              "country-years in the tails of the GDP source's growth reversals",
                                              "or growth from 1970)"),
@@ -1017,9 +1089,16 @@ variable_ui <- function(ns, v) {
                  stats::setNames(c("SD", "absolute"), c("SD of the country's variability",
                                                          if (v == "T") "Absolute units (C)" else "Absolute units (m)")),
                  selected = "SD", inline = TRUE),
-    selectInput(id("form"), "Arms", names(ARM_SUFFIXES), selected = "Quadratic arms"),
+    # Each arm on its own (none, linear, square, or both; not both none).
+    tags$div(class = "d-flex gap-2",
+      selectInput(id("arm_pos"), if (v == "T") "Warm arm (+)" else "Wet arm (+)", ARM_SIDE_CHOICES, selected = "sq"),
+      conditionalPanel(
+        sprintf("!input.symmetric_%s", v), ns = ns,
+        selectInput(id("arm_neg"), if (v == "T") "Cold arm (-)" else "Dry arm (-)", ARM_SIDE_CHOICES, selected = "sq")
+      )
+    ),
     checkboxInput(id("symmetric"), paste("Symmetric: one coefficient for both sides (the deviations unsplit:",
-                                         "x, x², or both; not demeaned)"), value = FALSE),
+                                         "x, x², or both, as the + arm; not demeaned)"), value = FALSE),
     checkboxGroupInput(id("inter"), "Interactions", MODIFIERS,
                        selected = DEFAULT_MODIFIERS[[paste0("inter_", v)]], inline = TRUE),
     radioButtons(id("shape"), "Shape of the interactions",
@@ -1228,9 +1307,11 @@ setting_server <- function(id, n, default_country, first = NULL) {
                                   effects = input$effects, convergence = input$convergence,
                                   convergence_iv = isTRUE(input$convergence_iv),
                                   quad_T = input$quad_T, quad_P = input$quad_P,
-                                  form_T = input$form_T, form_P = input$form_P,
+                                  arm_pos_T = input$arm_pos_T, arm_neg_T = input$arm_neg_T,
+                                  arm_pos_P = input$arm_pos_P, arm_neg_P = input$arm_neg_P,
                                   symmetric_T = input$symmetric_T, symmetric_P = input$symmetric_P,
                                   use_lags = input$use_lags, lags = input$lags,
+                                  use_leads = input$use_leads, leads = input$leads,
                                   inter_T = input$inter_T, inter_P = input$inter_P,
                                   low_threshold = input$low_threshold,
                                   moderators = input$moderators, share_trailing = input$share_trailing,
@@ -1246,11 +1327,19 @@ setting_server <- function(id, n, default_country, first = NULL) {
                                   exp_dry_value = input$exp_dry_value, exp_dry_measure = input$exp_dry_measure,
                                   spell_rule = input$spell_rule, dev_sd = input$dev_sd,
                                   cap_T = input$cap_T, cap_P = input$cap_P, shape_T = input$shape_T, shape_P = input$shape_P,
-                                  controls = input$controls,
+                                  controls = input$controls, sample = input$sample,
                                   drop_outliers = input$drop_outliers, outlier_tail = input$outlier_tail))
     spec <- reactive({
-      req(input$gdp, input$climate, input$baseline, input$form_T, input$form_P)
-      form <- c(TM = input$form_T, RR = input$form_P)
+      req(input$gdp, input$climate, input$baseline, input$arm_pos_T, input$arm_pos_P)
+      # The form of each variable's arms (arm_form()): warm / wet and cold / dry.
+      form_of_inputs <- function(v) {
+        pos <- input[[paste0("arm_pos_", v)]] %||% "sq"
+        neg <- input[[paste0("arm_neg_", v)]] %||% "sq"
+        validate(need(pos != "none" || neg != "none",
+                      sprintf("%s: choose at least one arm (both are none).", if (v == "T") "Temperature" else "Precipitation")))
+        arm_form(pos, neg)
+      }
+      form <- c(TM = form_of_inputs("T"), RR = form_of_inputs("P"))
       # The PWT outcomes and capital only with PWT (model_options()); an
       # unticked group is NULL: no interaction for that variable.
       checked <- model_options(list(gdp = input$gdp, outcome = input$outcome %||% "log",
@@ -1276,10 +1365,17 @@ setting_server <- function(id, n, default_country, first = NULL) {
       trailing <- input$baseline %in% TRAILING_BASELINES
       # Per variable: symmetric terms.
       symmetric <- c(TM = isTRUE(input$symmetric_T), RR = isTRUE(input$symmetric_P))
+      # Symmetric terms: one form for both sides (the + arm's, symmetric_form()).
+      for (v in c("TM", "RR")) if (symmetric[[v]]) form[[v]] <- symmetric_form(form[[v]])
       # The lags of the regressors (none unless ticked; 1 to the build's maximum).
       lags <- if (isTRUE(input$use_lags)) {
         req(is.finite(input$lags))
         as.integer(min(max(round(input$lags), 1), EXPLORER$max_lags %||% 20))
+      } else 0L
+      # The leads of the regressors (a placebo; none unless ticked).
+      leads <- if (isTRUE(input$use_leads)) {
+        req(is.finite(input$leads))
+        as.integer(min(max(round(input$leads), 1), MAX_LEADS))
       } else 0L
       weight <- input$weight %||% "population"
       # Exposure of the T terms (R/exposure.R): thresholds on the histogram's
@@ -1339,11 +1435,14 @@ setting_server <- function(id, n, default_country, first = NULL) {
         if (all(on)) paste0(" · ", text) else if (any(on)) paste0(" · ", text, " (", c(TM = "T", RR = "P")[on], ")")
       }
       # Controls (none ticked: none) and the growth outliers dropped.
-      controls <- intersect(CONTROL_CHOICES, input$controls %||% character(0))
+      controls <- intersect(available_controls(EXPLORER), input$controls %||% character(0))
       outliers <- if (isTRUE(input$drop_outliers)) input$outlier_tail %||% DEFAULT_OUTLIERS else "none"
+      # The countries of the estimation (all without the panels' sample rules).
+      sample <- if (is.null(EXPLORER$sample_rules)) "all" else input$sample %||% "all"
       # The label names the options only where they differ from the default.
       auto <- paste0(input$gdp, " × ", input$climate, " · ", baseline_label(input$baseline, input$style %||% "simple"),
                      " · ", form_label(form, symmetric), if (lags > 0) sprintf(" · %d lag%s", lags, if (lags > 1) "s" else ""),
+                     if (leads > 0) sprintf(" · placebo: %d lead%s", leads, if (leads > 1) "s" else ""),
                      " · ", interaction_label(inter),
                      if (uses_low) paste0(" (below ", format(round(low_threshold), big.mark = ","), ")"),
                      if (outcome != "log") paste0(" · outcome: ", OUTCOME_SHORT[[outcome]]),
@@ -1365,7 +1464,9 @@ setting_server <- function(id, n, default_country, first = NULL) {
                      which_vars(absolute, "absolute units"),
                      which_vars(shape == "splines", "splines"),
                      which_vars(cap, "capped"),
-                     if (!is.null(sample_label(controls, outliers))) paste0(" · ", sample_label(controls, outliers)))
+                     if (!is.null(sample_label(controls, outliers, sample))) {
+                       paste0(" · ", sample_label(controls, outliers, sample))
+                     })
       # The user's name of the setting (empty: none; the charts of the
       # countries then say "Setting n").
       user_label <- trimws(input$label %||% "")
@@ -1373,13 +1474,14 @@ setting_server <- function(id, n, default_country, first = NULL) {
                                        units = units_v,
                                        baseline = input$baseline, exposure = exposure,
                                        style = input$style %||% "simple",
-                                       form = form, symmetric = symmetric, lags = lags, inter = inter, shape = shape, fe = fe,
+                                       form = form, symmetric = symmetric, lags = lags, leads = leads, inter = inter, shape = shape, fe = fe,
                                        effects = effects, convergence = convergence,
                                        convergence_iv = convergence_iv, quad = quad,
                                        moderators = moderators, spell_rule = spell_rule, share_trailing = share_trailing,
                                        dev_sd = dev_sd,
                                        outcome = outcome, income_form = income$income_form, xi = income$xi,
-                                       controls = controls, outliers = outliers, low_threshold = low_threshold)
+                                       controls = controls, outliers = outliers, sample = sample,
+                                       low_threshold = low_threshold)
       list(n = n, label = if (nzchar(user_label)) user_label else auto, user_label = user_label, uses_kap = uses_kap,
            model = explorer_model(options, EXPLORER), options = options,
            sd_mode = sd_mode, clim_mode = clim_mode, cap = cap,
@@ -2299,6 +2401,12 @@ server <- function(input, output, session) {
       out <- stats::setNames(cell(m$coef, se, m$p), names(m$coef))
       if (nrow(m$levels)) out <- c(out, stats::setNames(cell(m$levels$estimate, m$levels$se, m$levels$p),
                                                         paste0("level:", m$levels$term)))
+      # The leads (a placebo; their level terms as "level:").
+      if (!is.null(m$lead_coef)) {
+        l <- m$lead_coef
+        out <- c(out, stats::setNames(cell(l$estimate, l$se, l$p),
+                                      ifelse(startsWith(l$term, "dev"), l$term, paste0("level:", l$term))))
+      }
       if (!is.null(m$convergence_coef)) {
         k <- m$convergence_coef
         out <- c(out, stats::setNames(cell(k[["estimate"]], k[["se"]], k[["p"]]), paste0("convergence:", m$convergence)))
@@ -2313,9 +2421,12 @@ server <- function(input, output, session) {
     })
     outcome_label <- function(m) paste0("growth of ", OUTCOME_SHORT[[m$outcome %||% "log"]], " (log points)")
     terms <- unique(unlist(lapply(coef_cells, names)))
-    extra <- startsWith(terms, "level:") | startsWith(terms, "convergence:") | startsWith(terms, "quad:")
-    terms <- c(terms[!extra], terms[startsWith(terms, "level:")], terms[startsWith(terms, "convergence:")],
-               terms[startsWith(terms, "quad:")])
+    # The leads (placebo) last: their deviation terms, then their levels.
+    placebo <- grepl("\\.f[0-9]+$", terms)
+    level <- startsWith(terms, "level:")
+    extra <- level | startsWith(terms, "convergence:") | startsWith(terms, "quad:") | placebo
+    terms <- c(terms[!extra], terms[level & !placebo], terms[startsWith(terms, "convergence:")],
+               terms[startsWith(terms, "quad:")], terms[placebo & !level], terms[placebo & level])
     test_names <- unique(unlist(lapply(models, function(m) m$tests$test)))
     rows <- c("Setting", "Outcome", terms, "Observations", "Countries", "Within adj. R2", "AIC", "BIC",
               "Against setting 1 (AIC / BIC / R2)", test_names)
@@ -2361,6 +2472,11 @@ server <- function(input, output, session) {
       "terms), each pair of characteristics when there are three or more, and all the interactions;",
       "with linear + quadratic arms, the squared arms (zero: linear arms suffice) and the linear arms",
       "(zero: quadratic arms suffice), for T, P and both.")),
+    tags$li(paste(
+      "Placebo (leads): the deviation terms, as the setting defines them, at t+1, ..., t+F, with the",
+      "characteristics of that year; their joint tests (zero: future deviations do not move this",
+      "year's growth) check for anticipation or spurious trends. The leads are controls only: not in",
+      "the responses, projections or the other joint tests.")),
     tags$li(paste(
       "AIC and BIC compare only models on the same rows. Against setting 1: better, worse, or",
       "indifferent when the difference cannot be told apart from noise (Vuong test clustered by",
@@ -4000,7 +4116,7 @@ server <- function(input, output, session) {
                       if (length(unique(m$shape %||% "linear")) == 1) (m$shape %||% "linear")[[1]] else paste0("T ", m$shape[["TM"]], ", P ", m$shape[["RR"]]), moderators, format(m$nobs, big.mark = ","), m$countries,
                       EXPLORER$start_year,
                       if (length(m$controls)) paste(CONTROL_SHORT[m$controls], collapse = ", ") else "none",
-                      outlier_text(m$outliers, m$gdp), test, levels, convergence))
+                      paste0(outlier_text(m$outliers, m$gdp), sample_text(m$sample)), test, levels, convergence))
     })
     tags$div(
       tags$ul(model_lines),

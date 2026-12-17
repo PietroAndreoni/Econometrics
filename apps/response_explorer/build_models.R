@@ -57,7 +57,10 @@
 #                 and P less its quadratic trend over the horizon
 #
 #   controls      conflict (minor, war), post-Soviet and post-Yugoslav collapse
-#                 years, each group optional (CONTROL_SETS)
+#                 years, and (since 2026-12-17, not the notebook's) the war
+#                 years of WAR_WINDOWS; each group optional (CONTROL_SETS)
+#   sample        the oil exporters and small states the app can leave out
+#                 of the estimation (SAMPLE_RULES, since 2026-12-17)
 #   outliers      the growth outliers whose cause does not involve weather, in
 #                 the 1% or 5% (the notebook's) tails of the GDP source's own
 #                 ERA5 panel (PWT or WB), of the change of growth from the
@@ -97,6 +100,9 @@ CONTROL_SETS <- list(conflict = grep("^conflict_", CONTROLS, value = TRUE),
                      soviet = grep("fsu_collapse", CONTROLS, value = TRUE),
                      yugoslav = grep("yug_collapse", CONTROLS, value = TRUE))
 stopifnot(setequal(unlist(CONTROL_SETS), CONTROLS))
+# The war years (2026-12-17; WAR_WINDOWS, functions/transition_collapse.R): a
+# group of their own, not among the notebook's controls.
+CONTROL_SETS$wars <- sprintf("i(%s, ref = 'none')", names(WAR_WINDOWS))
 
 # The growth outliers the app can drop, the notebook's rules with tails of
 # either size and for each GDP source: the country-years in the lowest and the
@@ -427,7 +433,8 @@ explorer_rows <- function(p) {
   # outlier_5).
   own <- outlier_years[[p$econ]]
   for (k in names(own)) d[[paste0("outlier_", k)]] <- paste(d$GID_0, d$year) %in% own[[k]]
-  control_columns <- c("conflict_low", "conflict_high", "fsu_collapse_year", "yug_collapse_year")
+  d <- add_war_years(d)
+  control_columns <- c("conflict_low", "conflict_high", "fsu_collapse_year", "yug_collapse_year", names(WAR_WINDOWS))
   list(rows = d %>%
          select(GID_0, GID_1, year, t, t2, TM, RR, TM_l1, RR_l1, all_of(OUTCOME), dlk_pc, dly_worker, all_of(control_columns),
                 starts_with("outlier_"),
@@ -529,6 +536,40 @@ for (weight in names(EXPLORER_WEIGHTS)) for (gdp in EXPLORER_GDP) for (climate i
   }
 }
 
+# The sample rules (2026-12-17, as hybrid_arms_search.R): the countries of the
+# panels that are oil exporters (mean WDI oil rents, NY.GDP.PETR.RT.ZS, above
+# OIL_RENTS_SHARE % of GDP over the years from 1970, data/oil/wb_oil_rents.csv;
+# countries without oil rents are kept) or small states (mean population below
+# SMALL_POP_MILLION million over the years from 1970: PWT 11.0, and the WDI
+# SP.POP.TOTL of data/wb_gdp_data.csv for the countries PWT lacks). The app
+# can leave them out of the estimation (R/fit.R, SAMPLE_CHOICES).
+OIL_RENTS_SHARE <- 10
+SMALL_POP_MILLION <- 1
+wdi_mean_from_1970 <- function(file, series) {
+  raw <- utils::read.csv(file, check.names = FALSE, na.strings = c("..", ""))
+  raw <- raw[raw$`Series Code` %in% series, ]
+  cols <- grep("^[0-9]{4} \\[YR", names(raw), value = TRUE)
+  cols <- cols[as.integer(substr(cols, 1, 4)) >= 1970]
+  stats::setNames(rowMeans(as.matrix(sapply(raw[cols], as.numeric)), na.rm = TRUE), raw$`Country Code`)
+}
+panel_countries <- sort(unique(unlist(lapply(panels, function(p) unique(p$rows$GID_0)))))
+oil_mean <- wdi_mean_from_1970(file.path("data", "oil", "wb_oil_rents.csv"), "NY.GDP.PETR.RT.ZS")
+pwt_pop <- readxl::read_excel(file.path("data", "pwt110.xlsx"), sheet = "Data")
+pwt_pop <- pwt_pop[pwt_pop$year >= 1970 & is.finite(pwt_pop$pop), ]
+pop_mean <- tapply(pwt_pop$pop, pwt_pop$countrycode, mean)
+wdi_pop <- wdi_mean_from_1970(file.path("data", "wb_gdp_data.csv"), "SP.POP.TOTL") / 1e6
+no_pwt <- setdiff(panel_countries, names(pop_mean))
+pop_mean <- c(pop_mean, wdi_pop[intersect(no_pwt, names(wdi_pop))])
+stopifnot(all(panel_countries %in% names(pop_mean)), all(is.finite(pop_mean[panel_countries])))
+SAMPLE_RULES <- list(
+  oil = sort(intersect(names(oil_mean)[is.finite(oil_mean) & oil_mean > OIL_RENTS_SHARE], panel_countries)),
+  small = sort(intersect(names(pop_mean)[pop_mean < SMALL_POP_MILLION], panel_countries)),
+  oil_rents_share = OIL_RENTS_SHARE, small_pop_million = SMALL_POP_MILLION,
+  oil_mean = oil_mean[intersect(names(oil_mean), panel_countries)], pop_mean = pop_mean[panel_countries]
+)
+message("Sample rules: ", length(SAMPLE_RULES$oil), " oil exporters, ", length(SAMPLE_RULES$small), " small states (",
+        length(union(SAMPLE_RULES$oil, SAMPLE_RULES$small)), " together) of ", length(panel_countries), " countries")
+
 # The most lags the app offers. The history stays from the start year minus
 # MAX_LAGS (the deviations are demeaned from then on), so with more than
 # MAX_LAGS lags a model's rows start lags - MAX_LAGS years after the start.
@@ -540,7 +581,7 @@ saveRDS(list(panels = panels, units = units, support = support, variability = va
              capital_units = CAPITAL_UNITS, outcome_columns = c(capital = "dlk_pc", worker = "dly_worker", lgdp = "lgdp_pc"),
              baselines = EXPLORER_BASELINES, units_suffix = EXPLORER_UNITS,
              fe_slopes = EXPLORER_FE_SLOPES, outcome = OUTCOME, controls = CONTROLS, control_sets = CONTROL_SETS,
-             outlier_tails = OUTLIER_TAILS,
+             war_windows = WAR_WINDOWS, sample_rules = SAMPLE_RULES, outlier_tails = OUTLIER_TAILS,
              spline_knot_probs = SPLINE_KNOT_PROBS, trailing_income_years = TRAILING_INCOME_YEARS,
              trailing_share_years = TRAILING_SHARE_YEARS, built = Sys.time(), start_year = START_YEAR),
         file.path(out_dir, "panels.rds"))
